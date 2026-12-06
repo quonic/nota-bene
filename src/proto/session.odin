@@ -17,21 +17,30 @@ PROTOCOL_NK :: "Noise_NKpsk2_25519_ChaChaPoly_BLAKE2b" // key known: authenticat
 
 // Every handshake is hybrid. Besides the X25519 exchanges of the Noise
 // pattern, the client sends a one-time ML-KEM-768 encapsulation key as the
-// payload of message one, and the server encapsulates to it. The ML-KEM
-// shared secret is the pattern's pre-shared key, mixed in at the end of
-// message two (`psk2`), so the transport keys stay secret unless both X25519
-// and ML-KEM are broken. The server sends the ciphertext in front of the
-// Noise part of message two, because the client needs the secret before it
-// can read that part; a changed ciphertext gives a different secret, and
-// message two then fails to decrypt.
+// payload of message one (sealed, and so in the transcript), and the server
+// encapsulates to it. The ML-KEM shared secret is the pattern's pre-shared
+// key, mixed in at the end of message two (`psk2`), so the transport keys
+// stay secret unless both X25519 and ML-KEM are broken. The server sends the
+// ciphertext in front of the Noise part of message two, because the client
+// needs the secret before it can read that part; a changed ciphertext gives
+// a different secret, and message two then fails to decrypt.
+//
+// core:crypto/noise only takes the psk in handshake_init, before either side
+// knows the secret, so both sides start with a zero placeholder and write
+// the secret into Handshake_State.psk before message two is processed. This
+// relies on the library reading that field only at the psk token (the last
+// token of message two in both patterns); test_hybrid_secret_is_mixed fails
+// if that ever changes.
 KEM         :: mlkem.Parameters.ML_KEM_768
 KEM_EK_SIZE :: 1184 // mlkem.ENCAPSULATION_KEY_SIZES[KEM]
 KEM_CT_SIZE :: 1088 // mlkem.CIPHERTEXT_SIZES[KEM]
 
-// The most the Noise part of message two takes: e, the encrypted s (NX
-// only) and the empty payload's tag.
-@(private)
-MAX_STEP_MSG2 :: 32 + (32 + noise.TAG_SIZE) + noise.TAG_SIZE
+// The sizes of the handshake frames. Message one is the mode byte, e and the
+// sealed ML-KEM key; message two is the ML-KEM ciphertext, then e, the
+// sealed s (NX only) and the tag of the empty payload.
+MSG1_SIZE    :: 1 + 32 + KEM_EK_SIZE + noise.TAG_SIZE
+MSG2_SIZE_NX :: KEM_CT_SIZE + 32 + (32 + noise.TAG_SIZE) + noise.TAG_SIZE
+MSG2_SIZE_NK :: KEM_CT_SIZE + 32 + noise.TAG_SIZE
 
 // The first handshake frame starts with this byte so the server knows which
 // pattern the client chose. It is also bound into the prologue, so changing
@@ -184,8 +193,7 @@ client_handshake :: proc(s: ^Session, conn: Conn, pinned: Maybe(Key)) -> (server
 		}
 		rs_ptr = &rs
 	}
-	// The secret is not known yet: it goes into hs.psk once it is, before
-	// the psk token is processed.
+	// The ML-KEM secret goes into hs.psk once it is known (see KEM).
 	no_psk: [noise.PSK_SIZE]u8
 	prologue := [5]u8{'N', 'B', '/', '2', mode}
 	if noise.handshake_init(&hs, true, prologue[:], nil, rs_ptr, protocol, no_psk[:]) != .Ok {
@@ -216,7 +224,8 @@ client_handshake :: proc(s: ^Session, conn: Conn, pinned: Maybe(Key)) -> (server
 		// not an NB/2 server) simply hangs up.
 		return {}, .Handshake if ferr == .Closed else ferr
 	}
-	if len(msg2) <= KEM_CT_SIZE {
+	// The payload of message two is empty, so its size is fixed.
+	if len(msg2) != (MSG2_SIZE_NK if mode == MODE_NK else MSG2_SIZE_NX) {
 		return {}, .Handshake
 	}
 	if !mlkem.decaps(&dk, msg2[:KEM_CT_SIZE], hs.psk[:]) {
@@ -260,14 +269,15 @@ server_handshake :: proc(s: ^Session, conn: Conn, static_key: ^ecdh.Private_Key)
 	}
 	ek, st := noise.handshake_read_message(&hs, first[1:], allocator = context.temp_allocator)
 	if !hs_ok(st) || len(ek) != KEM_EK_SIZE {
-		return .Handshake // includes NB/1 clients, which send no key
+		// NB/1 clients fail at the read: their message one has no tag.
+		return .Handshake
 	}
-	frame: [KEM_CT_SIZE + MAX_STEP_MSG2]u8
+	frame: [MSG2_SIZE_NX]u8
 	if !mlkem.encaps_ek_raw_bytes(KEM, ek, hs.psk[:], frame[:KEM_CT_SIZE]) {
 		return .Handshake // not a valid encapsulation key
 	}
 	msg2, wst := noise.handshake_write_message(&hs, nil, allocator = context.temp_allocator)
-	if !hs_ok(wst) || hs.status != .Handshake_Complete || len(msg2) > MAX_STEP_MSG2 {
+	if !hs_ok(wst) || hs.status != .Handshake_Complete || len(msg2) > len(frame) - KEM_CT_SIZE {
 		return .Handshake
 	}
 	copy(frame[KEM_CT_SIZE:], msg2)

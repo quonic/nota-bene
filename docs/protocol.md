@@ -55,8 +55,8 @@ The `psk2` pre-shared key is not shared in advance. It is the secret of an
 ML-KEM-768 exchange made during the handshake:
 
 ```text
--> mode, Noise message 1 with payload = ML-KEM encapsulation key   (1184 bytes)
-<- ML-KEM ciphertext (1088 bytes), Noise message 2 with an empty payload
+-> mode (1), e (32), sealed ML-KEM encapsulation key (1184 + 16)        = 1233 bytes
+<- ML-KEM ciphertext (1088), e (32), [sealed s (32 + 16)], tag (16)     = 1184 bytes (NX), 1136 (NK)
 ```
 
 1. **Mode byte.** The first handshake frame starts with a mode byte, `X` for
@@ -65,31 +65,36 @@ ML-KEM-768 exchange made during the handshake:
    either in transit makes the handshake fail.
 3. **Message one.** The client makes a new ML-KEM-768 key pair for every
    connection and sends the encapsulation key as the payload of Noise message
-   one, which puts it in the handshake transcript.
+   one. In the `psk` patterns that payload is sealed with a tag, which puts
+   the key in the handshake transcript. The key is public: in NX anyone can
+   derive the sealing key, and in NK it also depends on `es`.
 4. **Message two.** The server accepts both patterns, using its static key.
    It encapsulates to the client's key and uses the shared secret as the PSK.
    The frame holds the ML-KEM ciphertext, then Noise message two. The
    ciphertext comes first because the client needs the secret before it can
-   read the Noise part.
+   read the Noise part. The payload of message two is empty, so the client
+   accepts only a frame of exactly the size above.
 5. **Hybrid secrecy.** The `psk` token at the end of message two mixes the
    ML-KEM secret into the same chaining key as the X25519 results, so the
    transport keys are safe unless both X25519 and ML-KEM are broken. A
-   changed key or ciphertext leaves the two sides with different keys, so
-   message two fails to decrypt and the handshake fails.
+   changed ciphertext gives the client a different ML-KEM secret, and a
+   substituted encapsulation key (even one an attacker re-sealed correctly)
+   leaves the client with a different transcript. Either way message two
+   fails to decrypt and the handshake fails.
 6. **Split.** After the second message both sides split into transport keys.
    Each later frame carries exactly one Noise ciphertext: up to 65519 bytes of
    plaintext plus a 16-byte tag.
 7. **Rekeying.** Each direction rekeys after every 2^20 messages.
 
-ML-KEM adds about 2.3 KB and roughly 0.1 ms of computation (both sides
+ML-KEM adds about 2.3 KB and 0.1 to 0.15 ms of computation (both sides
 together) to each handshake. Pooled connections pay it once.
 
 **What stays classical.** Server keys are still X25519, so the hybrid
 exchange protects recorded traffic, not identity. A future attacker with a
 quantum computer could impersonate a server live, and could learn which
-server key an NX handshake revealed. Post-quantum server keys and hybrid
-publisher signatures (ML-DSA) are listed under
-[Not yet implemented](#not-yet-implemented).
+server key an NX handshake revealed: NX seals `s` before the ML-KEM secret
+is mixed in. Post-quantum server keys and hybrid publisher signatures
+(ML-DSA) are listed under [Not yet implemented](#not-yet-implemented).
 
 **No fallback.** There is no classical mode. A server rejects a handshake
 without an ML-KEM key (such as one from an NB/1 client), and an NB/1 server

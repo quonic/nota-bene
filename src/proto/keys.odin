@@ -98,11 +98,11 @@ static_key_load_or_create :: proc(
 ) {
 	if data, err := os.read_entire_file(path, context.temp_allocator); err == nil {
 		raw: [KEY_SIZE]u8
-		decoded, dok := hex.decode(
+		decoded, derr := hex.decode(
 			transmute([]u8)strings.trim_space(string(data)),
 			context.temp_allocator,
 		)
-		if !dok || len(decoded) != KEY_SIZE {
+		if derr != nil || len(decoded) != KEY_SIZE {
 			return false, false
 		}
 		copy(raw[:], decoded)

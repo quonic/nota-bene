@@ -3,7 +3,6 @@
 package server
 
 import "core:crypto/ecdh"
-import "core:crypto/ed25519"
 import "core:fmt"
 import "core:hash"
 import "core:net"
@@ -21,7 +20,7 @@ import "../proto"
 Config :: struct {
 	root:            string,
 	static_key:      ecdh.Private_Key,   // the server's identity
-	signer:          ed25519.Private_Key, // publisher key, used when `sign` is set
+	signer:          proto.Publisher_Key, // publisher key, used when `sign` is set
 	sign:            bool,
 	max_connections: int,
 	max_requests:    int, // per connection; 0 for no limit
@@ -126,6 +125,10 @@ destroy :: proc(srv: ^Server) {
 		srv.cache[path] = Cached_Bundle{}
 	}
 	delete(srv.cache)
+	// The keys are the caller's to set, but wiping them is the server's job
+	// once it is done.
+	ecdh.private_key_clear(&srv.cfg.static_key)
+	proto.publisher_key_clear(&srv.cfg.signer)
 }
 
 @(private)

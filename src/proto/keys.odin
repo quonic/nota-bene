@@ -3,6 +3,7 @@
 // server-key pinning. See docs/protocol.md.
 package proto
 
+import "core:crypto"
 import "core:crypto/ecdh"
 import "core:encoding/hex"
 import "core:os"
@@ -87,8 +88,8 @@ public_key_of :: proc(priv: ^ecdh.Private_Key) -> (k: Key) {
 	return
 }
 
-// Loads a server's static private key (hex text), creating it if the file
-// does not exist. New key files are readable by the owner only.
+// Loads a server's static private key (hex text), creating it only if the
+// file does not exist. New key files are readable by the owner only.
 static_key_load_or_create :: proc(
 	path: string,
 	key: ^ecdh.Private_Key,
@@ -96,31 +97,61 @@ static_key_load_or_create :: proc(
 	created: bool,
 	ok: bool,
 ) {
-	if data, err := os.read_entire_file(path, context.temp_allocator); err == nil {
-		raw: [KEY_SIZE]u8
-		decoded, derr := hex.decode(
-			transmute([]u8)strings.trim_space(string(data)),
-			context.temp_allocator,
-		)
-		if derr != nil || len(decoded) != KEY_SIZE {
-			return false, false
-		}
-		copy(raw[:], decoded)
-		return false, ecdh.private_key_set_bytes(key, .X25519, raw[:])
+	raw: [KEY_SIZE]u8
+	defer crypto.zero_explicit(&raw, size_of(raw))
+	if exists, rok := read_secret_file(path, raw[:]); exists {
+		return false, rok && ecdh.private_key_set_bytes(key, .X25519, raw[:])
+	} else if !rok {
+		return false, false
 	}
 	if !ecdh.private_key_generate(key, .X25519) {
 		return false, false
 	}
-	raw: [KEY_SIZE]u8
 	ecdh.private_key_bytes(key, raw[:])
-	text := hex.encode(raw[:], context.temp_allocator)
-	return true, write_private_file(
-		path,
-		strings.concatenate({string(text), "\n"}, context.temp_allocator),
-	)
+	return true, create_secret_file(path, raw[:])
 }
 
-// Writes a file only the owner can read.
+// Reads a secret of exactly len(dst) bytes, stored as hex text. `exists` is
+// false only when the file does not exist, which is when ok is true and the
+// caller may create it. Any other read error fails (exists and !ok), so a
+// key file that cannot be read right now is never replaced. The text is
+// wiped from memory afterwards.
+read_secret_file :: proc(path: string, dst: []u8) -> (exists: bool, ok: bool) {
+	data, err := os.read_entire_file(path, context.temp_allocator)
+	if err != nil {
+		return err != os.General_Error.Not_Exist, err == os.General_Error.Not_Exist
+	}
+	defer crypto.zero_explicit(raw_data(data), len(data))
+	decoded, derr := hex.decode(transmute([]u8)strings.trim_space(string(data)), context.temp_allocator)
+	defer crypto.zero_explicit(raw_data(decoded), len(decoded))
+	if derr != nil || len(decoded) != len(dst) {
+		return true, false
+	}
+	copy(dst, decoded)
+	return true, true
+}
+
+// Writes `secret` as hex text to a new file only the owner can read. Fails
+// if the file already exists, so it never replaces a key.
+create_secret_file :: proc(path: string, secret: []u8) -> bool {
+	text := make([]u8, 2 * len(secret) + 1, context.temp_allocator)
+	defer crypto.zero_explicit(raw_data(text), len(text))
+	digits := "0123456789abcdef"
+	for b, i in secret {
+		text[2 * i], text[2 * i + 1] = digits[b >> 4], digits[b & 15]
+	}
+	text[len(text) - 1] = '\n'
+	f, err := os.open(path, {.Write, .Create, .Excl}, {.Read_User, .Write_User})
+	if err != nil {
+		return false
+	}
+	defer os.close(f)
+	_, werr := os.write(f, text)
+	return werr == nil
+}
+
+// Writes a file only the owner can read, replacing what was there. Not for
+// keys: see create_secret_file.
 write_private_file :: proc(path, contents: string) -> bool {
 	f, err := os.open(path, {.Write, .Create, .Trunc}, {.Read_User, .Write_User})
 	if err != nil {

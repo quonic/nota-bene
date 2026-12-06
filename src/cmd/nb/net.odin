@@ -150,10 +150,8 @@ poll_fetch :: proc(b: ^Browser) {
 	key := cache_key(u)
 	if !r.not_modified {
 		publisher := ""
-		if len(r.bundle.publisher) == proto.KEY_SIZE {
-			pk: proto.Key
-			copy(pk[:], r.bundle.publisher)
-			publisher = proto.key_fingerprint(pk)
+		if len(r.bundle.publisher) > 0 { // bundle_decode checked its size and signature
+			publisher = proto.publisher_fingerprint(r.bundle.publisher)
 		}
 		if old, found := &b.cache[key]; found {
 			cached_page_destroy(old)

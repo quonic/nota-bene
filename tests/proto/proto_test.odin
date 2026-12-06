@@ -3,11 +3,15 @@ package proto_test
 import "core:crypto"
 import "core:crypto/ecdh"
 import "core:crypto/ed25519"
+import "core:crypto/mldsa"
 import "core:crypto/mlkem"
 import "core:crypto/noise"
+import "core:encoding/cbor"
 import "core:fmt"
+import "core:log"
 import "core:net"
 import "core:os"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -115,14 +119,15 @@ test_bundle_verification :: proc(t: ^testing.T) {
 	_, err = proto.bundle_decode(tampered)
 	testing.expect_value(t, err, proto.Error.Bad_Bundle)
 
-	// Signed bundles verify; a signature from another key does not.
-	signer: ed25519.Private_Key
-	testing.expect(t, ed25519.private_key_generate(&signer))
-	sdata, _, sok := proto.bundle_encode(code, nil, &signer, context.temp_allocator)
+	// Signed bundles verify, and a changed signature byte does not. (The
+	// hybrid details are in test_publisher_signatures.)
+	signer := new_publisher(t, 1)
+	defer free_publisher(signer)
+	sdata, _, sok := proto.bundle_encode(code, nil, signer, context.temp_allocator)
 	testing.expect(t, sok)
 	sb, serr := proto.bundle_decode(sdata)
 	testing.expect_value(t, serr, proto.Error.None)
-	testing.expect_value(t, len(sb.publisher), ed25519.PUBLIC_KEY_SIZE)
+	testing.expect_value(t, len(sb.publisher), proto.PUBLISHER_SIZE)
 	proto.bundle_destroy(&sb)
 
 	forged := make([]u8, len(sdata), context.temp_allocator)
@@ -154,6 +159,280 @@ test_bundle_verification :: proc(t: ^testing.T) {
 	_, aterr := proto.bundle_decode(atampered)
 	testing.expect_value(t, aterr, proto.Error.Bad_Bundle)
 }
+
+// A publisher key from a fixed seed: every byte is `fill`. On the heap: the
+// stdlib sizes an ML-DSA private key for its largest parameter set, about
+// 32 KiB.
+new_publisher :: proc(t: ^testing.T, fill: u8) -> ^proto.Publisher_Key {
+	seed: [proto.PUBLISHER_SEED_SIZE]u8
+	for &b in seed {
+		b = fill
+	}
+	k := new(proto.Publisher_Key)
+	testing.expect(t, proto.publisher_key_from_seed(k, seed[:]))
+	return k
+}
+
+free_publisher :: proc(k: ^proto.Publisher_Key) {
+	proto.publisher_key_clear(k)
+	free(k)
+}
+
+// Re-encodes a decoded bundle after a test has changed its fields.
+reencode :: proc(t: ^testing.T, b: proto.Bundle) -> []u8 {
+	data, err := cbor.marshal(b, cbor.ENCODE_SMALL, context.temp_allocator, context.temp_allocator)
+	testing.expect_value(t, err, nil)
+	return data
+}
+
+// Decodes a bundle that must verify, with its buffers in the temp allocator.
+decode_ok :: proc(t: ^testing.T, data: []u8) -> proto.Bundle {
+	b, err := proto.bundle_decode(data, context.temp_allocator)
+	testing.expect_value(t, err, proto.Error.None)
+	return b
+}
+
+@(test)
+test_rejected_bundle_is_empty :: proc(t: ^testing.T) {
+	// A rejected bundle comes back empty, so a caller that destroys every
+	// result (as nb does with fetch results) frees nothing twice. The
+	// test runner's tracking allocator reports any bad free.
+	signer := new_publisher(t, 1)
+	defer free_publisher(signer)
+	data, _, ok := proto.bundle_encode([]u8{1, 2, 3, 4}, nil, signer, context.temp_allocator)
+	testing.expect(t, ok)
+	bad_sig := make([]u8, len(data), context.temp_allocator)
+	copy(bad_sig, data)
+	bad_sig[len(bad_sig) - 1] ~= 1 // the ML-DSA signature's last byte
+	bad_hash := make([]u8, len(data), context.temp_allocator)
+	copy(bad_hash, data)
+	for i in 0 ..< len(bad_hash) - 3 {
+		if bad_hash[i] == 1 && bad_hash[i + 1] == 2 && bad_hash[i + 2] == 3 {
+			bad_hash[i + 1] = 9 // the code, so the hash no longer matches
+			break
+		}
+	}
+	for bad, i in ([][]u8{bad_sig, bad_hash}) {
+		b, err := proto.bundle_decode(bad)
+		testing.expectf(t, err == .Bad_Bundle, "case %d: %v", i, err)
+		testing.expectf(t, b.code == nil && b.hash == nil && b.publisher == nil && b.sig == nil && b.assets == nil, "case %d: a rejected bundle must be empty", i)
+		proto.bundle_destroy(&b)
+	}
+}
+
+@(test)
+test_publisher_sizes :: proc(t: ^testing.T) {
+	testing.expect_value(t, proto.DSA_PUBLIC_KEY_SIZE, mldsa.PUBLIC_KEY_SIZES[proto.PUBLISHER_DSA])
+	testing.expect_value(t, proto.DSA_SIGNATURE_SIZE, mldsa.SIGNATURE_SIZES[proto.PUBLISHER_DSA])
+}
+
+@(test)
+test_publisher_signatures :: proc(t: ^testing.T) {
+	code := []u8{1, 2, 3, 4}
+	a := new_publisher(t, 0xA)
+	defer free_publisher(a)
+	b := new_publisher(t, 0xB)
+	defer free_publisher(b)
+
+	adata, hash, aok := proto.bundle_encode(code, nil, a, context.temp_allocator)
+	testing.expect(t, aok)
+	bdata, _, bok := proto.bundle_encode(code, nil, b, context.temp_allocator)
+	testing.expect(t, bok)
+	ab := decode_ok(t, adata)
+	bb := decode_ok(t, bdata)
+	testing.expect_value(t, len(ab.publisher), proto.PUBLISHER_SIZE)
+	testing.expect_value(t, len(ab.sig), proto.PUBLISHER_SIGNATURE_SIZE)
+	ED_PK :: ed25519.PUBLIC_KEY_SIZE
+	ED_SIG :: ed25519.SIGNATURE_SIZE
+
+	// A changed byte in either half of the signature, or of the key, fails.
+	for field in ([]string{"sig", "publisher"}) {
+		split := ED_SIG if field == "sig" else ED_PK
+		for i in ([]int{0, split - 1, split, split + 100}) {
+			c := ab
+			bytes := make([]u8, len(ab.sig if field == "sig" else ab.publisher), context.temp_allocator)
+			copy(bytes, ab.sig if field == "sig" else ab.publisher)
+			bytes[i] ~= 1
+			if field == "sig" {
+				c.sig = bytes
+			} else {
+				c.publisher = bytes
+			}
+			_, err := proto.bundle_decode(reencode(t, c), context.temp_allocator)
+			testing.expectf(t, err == .Bad_Bundle, "flipped %s byte %d: %v", field, i, err)
+		}
+	}
+
+	// Each half alone is refused: a key without a signature, an ed25519-only
+	// key and signature, and the NB/1 form (ed25519 over "NB/1 bundle\0" ||
+	// hash), which an attacker who can forge ed25519 could otherwise use to
+	// drop the ML-DSA half.
+	nb1_msg := transmute([]u8)fmt.tprintf("NB/1 bundle\x00%s", string(hash[:]))
+	nb1_sig: [ED_SIG]u8
+	ed25519.sign(&a.ed, nb1_msg, nb1_sig[:])
+	halves := [][2][]u8{
+		{ab.publisher, nil},
+		{nil, ab.sig},
+		{ab.publisher[:ED_PK], ab.sig[:ED_SIG]},
+		{ab.publisher[ED_PK:], ab.sig[ED_SIG:]},
+		{ab.publisher[:ED_PK], nb1_sig[:]},
+	}
+	for h, i in halves {
+		c := ab
+		c.publisher, c.sig = h[0], h[1]
+		_, err := proto.bundle_decode(reencode(t, c), context.temp_allocator)
+		testing.expectf(t, err == .Bad_Bundle, "case %d (%d-byte key, %d-byte signature): %v", i, len(h[0]), len(h[1]), err)
+	}
+
+	// Halves of two valid signatures cannot be paired up: each half signs
+	// the whole composite key.
+	mixed_pub := make([]u8, proto.PUBLISHER_SIZE, context.temp_allocator)
+	mixed_sig := make([]u8, proto.PUBLISHER_SIGNATURE_SIZE, context.temp_allocator)
+	copy(mixed_pub, ab.publisher[:ED_PK])
+	copy(mixed_pub[ED_PK:], bb.publisher[ED_PK:])
+	copy(mixed_sig, ab.sig[:ED_SIG])
+	copy(mixed_sig[ED_SIG:], bb.sig[ED_SIG:])
+	mixed := ab
+	mixed.publisher, mixed.sig = mixed_pub, mixed_sig
+	_, merr := proto.bundle_decode(reencode(t, mixed), context.temp_allocator)
+	testing.expect_value(t, merr, proto.Error.Bad_Bundle)
+
+	// Someone who can forge a's ed25519 signatures and has an ML-DSA key of
+	// their own can sign validly, but the fingerprint covers both keys, so
+	// the page does not show a's name.
+	forger := new(proto.Publisher_Key)
+	defer free_publisher(forger)
+	forger.ed, forger.dsa = a.ed, b.dsa
+	fdata, _, fok := proto.bundle_encode(code, nil, forger, context.temp_allocator)
+	testing.expect(t, fok)
+	fb := decode_ok(t, fdata)
+	a_name := proto.publisher_fingerprint(ab.publisher, context.temp_allocator)
+	testing.expect(t, proto.publisher_fingerprint(fb.publisher, context.temp_allocator) != a_name, "a borrowed ed25519 key must not keep the publisher's name")
+	testing.expect(t, proto.publisher_fingerprint(bb.publisher, context.temp_allocator) != a_name)
+}
+
+@(test)
+test_publisher_key_file :: proc(t: ^testing.T) {
+	path := fmt.tprintf("%s/test_publisher.key", BUILD_DIR)
+	os.remove(path)
+	defer os.remove(path)
+
+	// A key file is the 32-byte seed in hex, as before signatures were
+	// hybrid; such a file keeps its ed25519 key.
+	seed: [proto.PUBLISHER_SEED_SIZE]u8
+	for &b, i in seed {
+		b = u8(i)
+	}
+	testing.expect(t, proto.write_private_file(path, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n"))
+	k := new(proto.Publisher_Key)
+	defer free_publisher(k)
+	created, ok := proto.signing_key_load_or_create(path, k)
+	testing.expect(t, ok && !created)
+	old: ed25519.Private_Key
+	testing.expect(t, ed25519.private_key_set_bytes(&old, seed[:]))
+	old_pub, pub: [ed25519.PUBLIC_KEY_SIZE]u8
+	ed25519.private_key_public_bytes(&old, old_pub[:])
+	ed25519.private_key_public_bytes(&k.ed, pub[:])
+	testing.expect(t, old_pub == pub, "an existing key file must keep its ed25519 key")
+
+	// The ML-DSA half is derived the same way every time, so a publisher's
+	// name never changes between versions. This pins the derivation.
+	publisher: [proto.PUBLISHER_SIZE]u8
+	proto.publisher_public_bytes(k, publisher[:])
+	testing.expect_value(t, proto.publisher_fingerprint(publisher[:], context.temp_allocator), PINNED_PUBLISHER_FINGERPRINT)
+
+	// A missing file is created, and loads back as the same key.
+	os.remove(path)
+	k2 := new(proto.Publisher_Key)
+	defer free_publisher(k2)
+	created, ok = proto.signing_key_load_or_create(path, k2)
+	testing.expect(t, ok && created)
+	text, rerr := os.read_entire_file(path, context.temp_allocator)
+	testing.expect(t, rerr == nil && len(text) == 2 * proto.PUBLISHER_SEED_SIZE + 1)
+	k3 := new(proto.Publisher_Key)
+	defer free_publisher(k3)
+	created, ok = proto.signing_key_load_or_create(path, k3)
+	testing.expect(t, ok && !created)
+	p2, p3: [proto.PUBLISHER_SIZE]u8
+	proto.publisher_public_bytes(k2, p2[:])
+	proto.publisher_public_bytes(k3, p3[:])
+	testing.expect(t, p2 == p3, "a created key must load back unchanged")
+
+	// Anything but a 32-byte seed is refused, and the file is left alone.
+	k4 := new(proto.Publisher_Key)
+	defer free_publisher(k4)
+	for bad in ([]string{"0001\n", "", "not hex at all\n", strings.repeat("ab", 33, context.temp_allocator)}) {
+		os.remove(path)
+		testing.expect(t, proto.write_private_file(path, bad))
+		created, ok = proto.signing_key_load_or_create(path, k4)
+		testing.expectf(t, !ok && !created, "%q must be refused", bad)
+		after, _ := os.read_entire_file(path, context.temp_allocator)
+		testing.expectf(t, string(after) == bad, "a refused key file must not be replaced (was %q)", bad)
+	}
+}
+
+@(test)
+test_unreadable_key_file_kept :: proc(t: ^testing.T) {
+	// A key file that exists but cannot be read right now (here: write-only)
+	// must fail to load, not be replaced by a new key. Both kinds of key.
+	path := fmt.tprintf("%s/test_unreadable.key", BUILD_DIR)
+	original := "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n"
+	defer os.remove(path)
+	for which in 0 ..< 2 {
+		os.remove(path)
+		testing.expect(t, proto.write_private_file(path, original))
+		testing.expect_value(t, os.chmod(path, {.Write_User}), nil)
+		if probe, perr := os.read_entire_file(path, context.temp_allocator); perr == nil {
+			_ = probe
+			log.warn("running as a user that can read a write-only file (root?): skipping")
+			return
+		}
+		created, ok: bool
+		if which == 0 {
+			k := new(proto.Publisher_Key)
+			created, ok = proto.signing_key_load_or_create(path, k)
+			free_publisher(k)
+		} else {
+			k: ecdh.Private_Key
+			created, ok = proto.static_key_load_or_create(path, &k)
+		}
+		testing.expectf(t, !ok && !created, "key %d: an unreadable key file must fail to load: created=%v ok=%v", which, created, ok)
+		testing.expect_value(t, os.chmod(path, {.Read_User, .Write_User}), nil)
+		after, _ := os.read_entire_file(path, context.temp_allocator)
+		testing.expectf(t, string(after) == original, "key %d: an unreadable key file must not be replaced", which)
+	}
+}
+
+// A bundle signed by Python's cryptography (OpenSSL), not by this code:
+// see testdata/make_signed_bundle.py.
+SIGNED_BUNDLE :: #load("testdata/signed_bundle.cbor")
+
+@(test)
+test_signed_bundle_vector :: proc(t: ^testing.T) {
+	b := decode_ok(t, SIGNED_BUNDLE)
+	testing.expect_value(t, string(b.code), "\x01\x02\x03\x04")
+	testing.expect_value(t, len(b.assets), 0)
+	testing.expect_value(t, proto.publisher_fingerprint(b.publisher, context.temp_allocator), PINNED_PUBLISHER_FINGERPRINT)
+	// The seed behind it is the one test_publisher_key_file pins.
+	k := new_publisher_seed(t, 0)
+	defer free_publisher(k)
+	publisher: [proto.PUBLISHER_SIZE]u8
+	proto.publisher_public_bytes(k, publisher[:])
+	testing.expect(t, string(publisher[:]) == string(b.publisher), "the vector's key must be the one derived from seed 00..1f")
+}
+
+// A publisher key from the seed start, start+1, ... (mod 256).
+new_publisher_seed :: proc(t: ^testing.T, start: u8) -> ^proto.Publisher_Key {
+	seed: [proto.PUBLISHER_SEED_SIZE]u8
+	for &b, i in seed {
+		b = start + u8(i)
+	}
+	k := new(proto.Publisher_Key)
+	testing.expect(t, proto.publisher_key_from_seed(k, seed[:]))
+	return k
+}
+
+PINNED_PUBLISHER_FINGERPRINT :: "vqpo-h2bj-txrc-b246" // seed 00 01 .. 1f; checked against Python cryptography (OpenSSL)
 
 // An in-memory byte pipe, so sessions can be tested (and tampered with)
 // without sockets.
@@ -614,7 +893,9 @@ test_fetch :: proc(t: ^testing.T) {
 	srv: server.Server
 	srv.cfg.root = BUILD_DIR
 	testing.expect(t, ecdh.private_key_generate(&srv.cfg.static_key, .X25519))
-	testing.expect(t, ed25519.private_key_generate(&srv.cfg.signer))
+	seed: [proto.PUBLISHER_SEED_SIZE]u8
+	crypto.rand_bytes(seed[:])
+	testing.expect(t, proto.publisher_key_from_seed(&srv.cfg.signer, seed[:]))
 	srv.cfg.sign = true
 	if err := server.listen(&srv, {address = net.IP4_Loopback, port = 0}); !testing.expectf(t, err == nil, "listen: %v", err) {
 		return
@@ -637,7 +918,7 @@ test_fetch :: proc(t: ^testing.T) {
 	testing.expect(t, r.server_key == server_pub)
 	testing.expect_value(t, len(r.bundle.code), len(hello))
 	testing.expect(t, string(r.bundle.code) == string(hello), "bundle code differs from the file")
-	testing.expect_value(t, len(r.bundle.publisher), ed25519.PUBLIC_KEY_SIZE)
+	testing.expect_value(t, len(r.bundle.publisher), proto.PUBLISHER_SIZE)
 	hash := make([]u8, len(r.bundle.hash), context.temp_allocator)
 	copy(hash, r.bundle.hash)
 	proto.fetch_result_destroy(&r)

@@ -55,7 +55,7 @@ Serve pages over the network and browse them:
 ./build/nb nb://localhost/feed    # a page that fetches build/site/feed.txt
 ```
 
-On the first visit, `nb` pins the server's key in `~/.config/nota-bene/known_hosts`. Site storage, `history` and `bookmarks` also live in that directory; use `--profile DIR` to point `nb` somewhere else. Later visits fail loudly if the server cannot prove it holds that key. `nbd --sign publisher.key` also signs every page, and `nb` shows who signed it in the status bar.
+On the first visit, `nb` pins the server's key in `~/.config/nota-bene/known_hosts`. Site storage, `history` and `bookmarks` also live in that directory; use `--profile DIR` to point `nb` somewhere else. Later visits fail loudly if the server cannot prove it holds that key. `nbd --sign publisher.key` also signs every page with both ed25519 and ML-DSA-65, and `nb` shows who signed it in the status bar.
 
 Keys:
 
@@ -91,7 +91,7 @@ box direction="column" gap="12"
 - Odin Programming Language
 - Custom virtual machine: a user-mode RV64GC interpreter
 - SDL3 and SDL3_ttf (FreeType and HarfBuzz) for windowing and text
-- `core:crypto/noise` (Noise NXpsk2/NKpsk2, X25519, ChaCha20-Poly1305, BLAKE2b) and `core:crypto/mlkem` (ML-KEM-768) for hybrid post-quantum transport encryption, and ed25519 for page signatures
+- `core:crypto/noise` (Noise NXpsk2/NKpsk2, X25519, ChaCha20-Poly1305, BLAKE2b) and `core:crypto/mlkem` (ML-KEM-768) for hybrid post-quantum transport encryption, and ed25519 with ML-DSA-65 (`core:crypto/mldsa`) for hybrid page signatures
 
 ## Supported Platforms
 

@@ -3,9 +3,9 @@
 NB/2 is how the browser (`nb`) fetches pages from servers (`nbd`). The
 implementation is in [`src/proto`](../src/proto) and
 [`src/server`](../src/server). It is built entirely on Odin's standard
-library (`core:crypto/noise`, `core:crypto/mlkem`, `core:net`,
-`core:encoding/cbor`, `core:crypto/ed25519`, `core:crypto/blake2b`), with no
-TLS or OpenSSL.
+library (`core:crypto/noise`, `core:crypto/mlkem`, `core:crypto/mldsa`,
+`core:crypto/ed25519`, `core:crypto/blake2b`, `core:net`,
+`core:encoding/cbor`), with no TLS or OpenSSL.
 
 ## Goals
 
@@ -93,8 +93,9 @@ together) to each handshake. Pooled connections pay it once.
 exchange protects recorded traffic, not identity. A future attacker with a
 quantum computer could impersonate a server live, and could learn which
 server key an NX handshake revealed: NX seals `s` before the ML-KEM secret
-is mixed in. Post-quantum server keys and hybrid publisher signatures
-(ML-DSA) are listed under [Not yet implemented](#not-yet-implemented).
+is mixed in. Post-quantum server keys are listed under
+[Not yet implemented](#not-yet-implemented). Publisher signatures are already
+hybrid (see [Page bundles](#page-bundles)).
 
 **No fallback.** There is no classical mode. A server rejects a handshake
 without an ML-KEM key (such as one from an NB/1 client), and an NB/1 server
@@ -228,19 +229,61 @@ bundle = {
   "code":      bstr,               ; the page ELF; its manifest is the .nb_manifest section
   "assets":    { * tstr => bstr },  ; files shipped with the page, by relative path
   "hash":      bstr,               ; BLAKE2b-256 of the deterministic CBOR of { "code", "assets" }
-  "publisher": bstr,               ; ed25519 public key, or empty
-  "sig":       bstr,               ; ed25519 over "NB/1 bundle\0" || hash, or empty
+  "publisher": bstr,               ; ed25519 public key (32) || ML-DSA-65 public key (1952), or empty
+  "sig":       bstr,               ; ed25519 signature (64) || ML-DSA-65 signature (3309) of M, or empty
 }
-```
 
-The signing context keeps the name `NB/1 bundle`: the bundle format did not
-change in NB/2, so existing signatures stay valid.
+M = "NB/2 bundle\0" || hash || publisher
+```
 
 The browser rejects any bundle whose hash does not match its content, and any
 signed bundle whose signature does not verify. The **transport key** proves
 which server you are talking to. The **publisher key**, used with
 `nbd --sign`, proves who produced the page, so mirrors and caches can serve
 it. The status bar shows the publisher's fingerprint ("signed by …").
+
+**Hybrid signatures.** A publisher has an ed25519 key and an ML-DSA-65 key
+(FIPS 204, empty context), and a signed bundle carries both keys and both
+signatures:
+
+- **Both halves must verify.** Forging a signature under a given composite
+  key takes breaking both algorithms. A bundle with only one half, including
+  the ed25519-only form of NB/1, is rejected rather than shown as signed.
+- **Each half signs the whole composite key** (it is part of `M`), so halves
+  of two different publishers' signatures cannot be paired up.
+- **The fingerprint covers both keys:** it is the first 16 base32 characters
+  of BLAKE2b-256(`publisher`), grouped like a server key's. Someone who can
+  forge a publisher's ed25519 signatures but brings their own ML-DSA key
+  signs under a different name.
+- **Cost:** a signed bundle is about 5.4 KB larger than an unsigned one
+  (5.3 KB more than an NB/1 ed25519 signature). `nbd` signs a page once and
+  caches the result until the page changes. The ML-DSA signature is
+  randomized, so it differs between `nbd` runs; `hash` does not, so cached
+  copies stay valid.
+
+`nbd` prints the fingerprint it signs with at startup ("signing pages as
+…").
+
+**What the fingerprint can and cannot prove.** The browser pins no
+publisher keys: a signature is only checked against the key the bundle
+itself carries, and the user sees the 80-bit fingerprint. So:
+
+- A forger does not have to break the signature, only to find a key whose
+  fingerprint matches. That takes about 2^80 key generations classically.
+  A quantum attacker could search ed25519 public keys with Grover's
+  algorithm (about 2^40 steps) next to an ML-DSA key of their own, then
+  break the ed25519 key it finds. That is much weaker than ML-DSA-65.
+- Anyone on the path, such as a mirror, can drop `publisher` and `sig`; the
+  page then shows as unsigned, with no warning.
+
+This was no different with NB/1, which showed 80 bits of the ed25519 key.
+Server keys are shown the same way but pinned in full in `known_hosts`.
+Pinning publisher keys is listed under
+[Not yet implemented](#not-yet-implemented).
+
+**Encoding.** The decoder accepts the map's keys in any order and ignores
+unknown keys, so two encodings can carry the same bundle. Only `hash` names
+a bundle's content; the signatures are checked on the decoded fields.
 
 **Assets:** `nbd` puts every file under `name.assets/` into the bundle of
 `name.elf` (`index.assets/` for `index.elf`), keyed by its path relative to
@@ -259,7 +302,11 @@ and back send its hash as `have`, so an unchanged page costs only a 304.
 | File | Holds |
 | --- | --- |
 | `nbd.key` (`nbd --key`) | the server's X25519 private key, hex. Created on first run, mode 0600. |
-| `--sign FILE` | the publisher's ed25519 private key, hex. Created on first use. |
+| `--sign FILE` | the publisher's 32-byte seed, hex. Created on first use, mode 0600. The seed is the ed25519 private key, and the ML-DSA-65 seed is HKDF-SHA512(salt = empty, ikm = seed, info = `NB publisher ML-DSA-65 seed`, 32 bytes), so key files from before hybrid signatures keep their ed25519 key (their fingerprint does change). Someone who breaks ed25519 learns its secret scalar, not the seed, so the ML-DSA key stays secret. |
+
+`nbd` creates a key file only when it does not exist, and never replaces
+one: if a key file exists but cannot be read or holds anything but a key of
+the right size, `nbd` stops with an error.
 | `~/.config/nota-bene/known_hosts` | pinned server keys, one `host:port key` per line. `nb --profile DIR` moves the whole profile, and `$XDG_CONFIG_HOME` and `%APPDATA%` are honoured. |
 | `~/.config/nota-bene/storage/` | per-site storage (see [syscalls.md](syscalls.md#storage-0x400)) |
 | `~/.config/nota-bene/history` | pages the user loaded, one `time<TAB>address<TAB>title` line each (Unix seconds), oldest first. At most 1000. |
@@ -270,8 +317,9 @@ and back send its hash as `have`, so an unchanged page costs only a 304.
 
 - **Per-site client keys (`Noise_XK`):** passwordless logins that cannot be
   linked across sites.
-- **Hybrid publisher signatures:** an ML-DSA-65 signature next to the ed25519
-  one (`core:crypto/mldsa`), both required when present.
+- **Pinned publisher keys:** pin the full BLAKE2b-256 of a site's publisher
+  key on first use, warn when it changes or a signature disappears, and show
+  more than 80 bits.
 - **Post-quantum server keys:** an identity that hashes the X25519 key
   together with an ML-DSA key, with the server signing the handshake hash.
   Addresses, DNS records and `known_hosts` would keep 32-byte keys, but NK

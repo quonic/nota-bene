@@ -1,6 +1,7 @@
 package proto
 
 import "core:crypto/ecdh"
+import "core:crypto/mlkem"
 import "core:crypto/noise"
 import "core:net"
 import "core:time"
@@ -10,9 +11,27 @@ import "core:time"
 MAX_FRAME     :: noise.MAX_PACKET_SIZE // 65535
 MAX_PLAINTEXT :: MAX_FRAME - noise.TAG_SIZE
 
-PROLOGUE    :: "NB/1"
-PROTOCOL_NX :: "Noise_NX_25519_ChaChaPoly_BLAKE2b" // first contact: the server sends its key
-PROTOCOL_NK :: "Noise_NK_25519_ChaChaPoly_BLAKE2b" // key known: authenticated from message one
+PROLOGUE    :: "NB/2"
+PROTOCOL_NX :: "Noise_NXpsk2_25519_ChaChaPoly_BLAKE2b" // first contact: the server sends its key
+PROTOCOL_NK :: "Noise_NKpsk2_25519_ChaChaPoly_BLAKE2b" // key known: authenticated from message one
+
+// Every handshake is hybrid. Besides the X25519 exchanges of the Noise
+// pattern, the client sends a one-time ML-KEM-768 encapsulation key as the
+// payload of message one, and the server encapsulates to it. The ML-KEM
+// shared secret is the pattern's pre-shared key, mixed in at the end of
+// message two (`psk2`), so the transport keys stay secret unless both X25519
+// and ML-KEM are broken. The server sends the ciphertext in front of the
+// Noise part of message two, because the client needs the secret before it
+// can read that part; a changed ciphertext gives a different secret, and
+// message two then fails to decrypt.
+KEM         :: mlkem.Parameters.ML_KEM_768
+KEM_EK_SIZE :: 1184 // mlkem.ENCAPSULATION_KEY_SIZES[KEM]
+KEM_CT_SIZE :: 1088 // mlkem.CIPHERTEXT_SIZES[KEM]
+
+// The most the Noise part of message two takes: e, the encrypted s (NX
+// only) and the empty payload's tag.
+@(private)
+MAX_STEP_MSG2 :: 32 + (32 + noise.TAG_SIZE) + noise.TAG_SIZE
 
 // The first handshake frame starts with this byte so the server knows which
 // pattern the client chose. It is also bound into the prologue, so changing
@@ -31,7 +50,7 @@ Error :: enum {
 	Connect,        // could not reach the server
 	Closed,         // the peer went away (or timed out)
 	Bad_Frame,
-	Handshake,      // handshake failed: wrong pinned key, tampering, or not an NB/1 server
+	Handshake,      // handshake failed: wrong pinned key, tampering, or not an NB/2 server
 	Decrypt,        // a transport message failed authentication
 	Key_Mismatch,   // the server's key is not the one pinned for it
 	Too_Large,
@@ -165,12 +184,24 @@ client_handshake :: proc(s: ^Session, conn: Conn, pinned: Maybe(Key)) -> (server
 		}
 		rs_ptr = &rs
 	}
-	prologue := [5]u8{'N', 'B', '/', '1', mode}
-	if noise.handshake_init(&hs, true, prologue[:], nil, rs_ptr, protocol) != .Ok {
+	// The secret is not known yet: it goes into hs.psk once it is, before
+	// the psk token is processed.
+	no_psk: [noise.PSK_SIZE]u8
+	prologue := [5]u8{'N', 'B', '/', '2', mode}
+	if noise.handshake_init(&hs, true, prologue[:], nil, rs_ptr, protocol, no_psk[:]) != .Ok {
 		return {}, .Handshake
 	}
 
-	msg1, st := noise.handshake_write_message(&hs, nil, allocator = context.temp_allocator)
+	// A fresh ML-KEM key for every connection, like the ephemeral X25519 key.
+	dk: mlkem.Decapsulation_Key
+	defer mlkem.decapsulation_key_clear(&dk)
+	if !mlkem.decapsulation_key_generate(&dk, KEM) {
+		return {}, .Handshake
+	}
+	ek: [KEM_EK_SIZE]u8
+	mlkem.decapsulation_key_encaps_bytes(&dk, ek[:])
+
+	msg1, st := noise.handshake_write_message(&hs, ek[:], allocator = context.temp_allocator)
 	if !hs_ok(st) {
 		return {}, .Handshake
 	}
@@ -182,12 +213,18 @@ client_handshake :: proc(s: ^Session, conn: Conn, pinned: Maybe(Key)) -> (server
 	msg2, ferr := read_frame(conn, s.frame[:])
 	if ferr != nil {
 		// A server that cannot complete the handshake (wrong pinned key, or
-		// not an NB/1 server) simply hangs up.
+		// not an NB/2 server) simply hangs up.
 		return {}, .Handshake if ferr == .Closed else ferr
 	}
-	_, st = noise.handshake_read_message(&hs, msg2, allocator = context.temp_allocator)
-	if !hs_ok(st) || hs.status != .Handshake_Complete {
+	if len(msg2) <= KEM_CT_SIZE {
 		return {}, .Handshake
+	}
+	if !mlkem.decaps(&dk, msg2[:KEM_CT_SIZE], hs.psk[:]) {
+		return {}, .Handshake
+	}
+	_, st = noise.handshake_read_message(&hs, msg2[KEM_CT_SIZE:], allocator = context.temp_allocator)
+	if !hs_ok(st) || hs.status != .Handshake_Complete {
+		return {}, .Handshake // includes a wrong ML-KEM secret: decapsulation itself never fails
 	}
 	peer, pst := noise.handshake_peer_identity(&hs)
 	if pst != .Ok {
@@ -216,19 +253,25 @@ server_handshake :: proc(s: ^Session, conn: Conn, static_key: ^ecdh.Private_Key)
 	case MODE_NK: protocol = PROTOCOL_NK
 	case:         return .Handshake
 	}
-	prologue := [5]u8{'N', 'B', '/', '1', first[0]}
-	if noise.handshake_init(&hs, false, prologue[:], static_key, nil, protocol) != .Ok {
+	no_psk: [noise.PSK_SIZE]u8
+	prologue := [5]u8{'N', 'B', '/', '2', first[0]}
+	if noise.handshake_init(&hs, false, prologue[:], static_key, nil, protocol, no_psk[:]) != .Ok {
 		return .Handshake
 	}
-	_, st := noise.handshake_read_message(&hs, first[1:], allocator = context.temp_allocator)
-	if !hs_ok(st) {
-		return .Handshake
+	ek, st := noise.handshake_read_message(&hs, first[1:], allocator = context.temp_allocator)
+	if !hs_ok(st) || len(ek) != KEM_EK_SIZE {
+		return .Handshake // includes NB/1 clients, which send no key
+	}
+	frame: [KEM_CT_SIZE + MAX_STEP_MSG2]u8
+	if !mlkem.encaps_ek_raw_bytes(KEM, ek, hs.psk[:], frame[:KEM_CT_SIZE]) {
+		return .Handshake // not a valid encapsulation key
 	}
 	msg2, wst := noise.handshake_write_message(&hs, nil, allocator = context.temp_allocator)
-	if !hs_ok(wst) || hs.status != .Handshake_Complete {
+	if !hs_ok(wst) || hs.status != .Handshake_Complete || len(msg2) > MAX_STEP_MSG2 {
 		return .Handshake
 	}
-	write_frame(conn, msg2) or_return
+	copy(frame[KEM_CT_SIZE:], msg2)
+	write_frame(conn, frame[:KEM_CT_SIZE + len(msg2)]) or_return
 	if noise.handshake_split(&hs, &s.cs) != .Ok {
 		return .Handshake
 	}

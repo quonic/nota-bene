@@ -1,4 +1,4 @@
-// Package server serves page bundles over NB/1 from a directory. It is the
+// Package server serves page bundles over NB/2 from a directory. It is the
 // core of nbd, and is also started in-process by the tests.
 package server
 

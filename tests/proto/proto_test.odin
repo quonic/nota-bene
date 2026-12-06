@@ -1,7 +1,10 @@
 package proto_test
 
+import "core:crypto"
 import "core:crypto/ecdh"
 import "core:crypto/ed25519"
+import "core:crypto/mlkem"
+import "core:crypto/noise"
 import "core:fmt"
 import "core:net"
 import "core:os"
@@ -159,6 +162,8 @@ Pipe :: struct {
 	cond:   sync.Cond,
 	buf:    [dynamic]u8,
 	closed: bool,
+	flip:   int, // if set, the byte at offset flip-1 of everything written gets a bit flipped
+	written: int,
 }
 
 pipe_conn :: proc(r, w: ^Pipe) -> proto.Conn {
@@ -183,7 +188,12 @@ pipe_conn :: proc(r, w: ^Pipe) -> proto.Conn {
 		write = proc(data: rawptr, buf: []u8) -> bool {
 			p := (^Ends)(data).w
 			sync.mutex_lock(&p.mu)
+			start := len(p.buf)
 			append(&p.buf, ..buf)
+			if p.flip > p.written && p.flip <= p.written + len(buf) {
+				p.buf[start + p.flip - 1 - p.written] ~= 1
+			}
+			p.written += len(buf)
 			sync.cond_broadcast(&p.cond)
 			sync.mutex_unlock(&p.mu)
 			return true
@@ -289,6 +299,149 @@ test_pinned_key_mismatch :: proc(t: ^testing.T) {
 	testing.expect_value(t, cerr2, proto.Error.None)
 	testing.expect_value(t, serr2, proto.Error.None)
 	testing.expect(t, learned == proto.public_key_of(&key))
+}
+
+// Offsets into the first handshake frame of NX: the 2-byte length, the mode
+// byte, the client's ephemeral X25519 key, then the ML-KEM key in the clear.
+NX_MSG1_EK_OFFSET :: 2 + 1 + 32
+
+@(test)
+test_hybrid_tampering :: proc(t: ^testing.T) {
+	key: ecdh.Private_Key
+	testing.expect(t, ecdh.private_key_generate(&key, .X25519))
+
+	// A changed ML-KEM key changes the transcript (or is not a valid key at
+	// all), so the handshake fails rather than agreeing on a key an attacker
+	// chose. Every hybrid byte is covered: the first, one in the middle and
+	// the last.
+	for off in ([]int{0, proto.KEM_EK_SIZE / 2, proto.KEM_EK_SIZE - 1}) {
+		c2s, s2c: Pipe
+		c2s.flip = NX_MSG1_EK_OFFSET + off + 1
+		client, srv, _, cerr, _ := handshake_pair(t, &c2s, &s2c, &key, nil)
+		free(client)
+		free(srv)
+		delete(c2s.buf)
+		delete(s2c.buf)
+		testing.expectf(t, cerr == .Handshake, "flipped ML-KEM key byte %d: %v", off, cerr)
+	}
+
+	// Message two is the length, the ML-KEM ciphertext, then the Noise part:
+	// e, the encrypted s and the payload's tag. A changed ciphertext gives
+	// the client a different secret, so the Noise part fails to decrypt; a
+	// changed tag fails the same way.
+	MSG2_LEN :: 2 + proto.KEM_CT_SIZE + 32 + (32 + noise.TAG_SIZE) + noise.TAG_SIZE
+	for flip in ([]int{2 + 1, 2 + proto.KEM_CT_SIZE, MSG2_LEN}) {
+		c2s, s2c: Pipe
+		s2c.flip = flip
+		client, srv, _, cerr, _ := handshake_pair(t, &c2s, &s2c, &key, nil)
+		free(client)
+		free(srv)
+		delete(c2s.buf)
+		delete(s2c.buf)
+		testing.expectf(t, cerr == .Handshake, "flipped message two byte %d: %v", flip - 1, cerr)
+	}
+}
+
+Client_Side :: struct {
+	session: ^proto.Session,
+	conn:    proto.Conn,
+	err:     proto.Error,
+}
+
+// Plays the server by hand against the real client, with the ML-KEM secret
+// as the pre-shared key, or a random key instead when `wrong_ss` is set. Returns the client's
+// result, and on success checks that the client's transport keys match the
+// ones the hand-made side derived.
+fake_server_handshake :: proc(t: ^testing.T, key: ^ecdh.Private_Key, wrong_ss: bool) -> proto.Error {
+	c2s, s2c: Pipe
+	defer delete(c2s.buf)
+	defer delete(s2c.buf)
+	client := new(proto.Session)
+	defer free(client)
+	side := Client_Side{session = client, conn = pipe_conn(&s2c, &c2s)}
+	th := thread.create_and_start_with_poly_data(&side, proc(c: ^Client_Side) {
+		_, c.err = proto.client_handshake(c.session, c.conn, nil)
+	})
+	defer thread.destroy(th) // after the join below; destroy also joins, which is then a no-op
+	conn := pipe_conn(&c2s, &s2c)
+
+	buf: [proto.MAX_FRAME]u8
+	first, ferr := proto.read_frame(conn, buf[:])
+	if !testing.expect_value(t, ferr, proto.Error.None) {
+		pipe_close(&s2c)
+		thread.join(th)
+		return .Closed
+	}
+	hs: noise.Handshake_State
+	defer noise.handshake_reset(&hs)
+	no_psk: [noise.PSK_SIZE]u8
+	prologue := [5]u8{'N', 'B', '/', '2', first[0]}
+	testing.expect_value(t, first[0], proto.MODE_NX)
+	testing.expect_value(t, noise.handshake_init(&hs, false, prologue[:], key, nil, proto.PROTOCOL_NX, no_psk[:]), noise.Status.Ok)
+	ek, _ := noise.handshake_read_message(&hs, first[1:], allocator = context.temp_allocator)
+	testing.expect_value(t, len(ek), proto.KEM_EK_SIZE)
+
+	ct: [proto.KEM_CT_SIZE]u8
+	testing.expect(t, mlkem.encaps_ek_raw_bytes(proto.KEM, ek, hs.psk[:], ct[:]))
+	if wrong_ss {
+		crypto.rand_bytes(hs.psk[:])
+	}
+	msg2, _ := noise.handshake_write_message(&hs, nil, allocator = context.temp_allocator)
+	frame := make([]u8, proto.KEM_CT_SIZE + len(msg2), context.temp_allocator)
+	copy(frame, ct[:])
+	copy(frame[proto.KEM_CT_SIZE:], msg2)
+	proto.write_frame(conn, frame)
+
+	thread.join(th)
+	if side.err != nil {
+		return side.err
+	}
+	// The client's first transport message opens with the keys the
+	// hand-made side split.
+	cs: noise.Cipher_States
+	defer noise.cipherstates_reset(&cs)
+	testing.expect_value(t, noise.handshake_split(&hs, &cs), noise.Status.Ok)
+	testing.expect_value(t, proto.session_send(client, transmute([]u8)string("hello")), proto.Error.None)
+	sealed, _ := proto.read_frame(conn, buf[:])
+	opened, ost := noise.open_message(&cs, nil, sealed, allocator = context.temp_allocator)
+	testing.expect(t, ost == .Ok && string(opened) == "hello", "both sides must split the same transport keys")
+	return nil
+}
+
+@(test)
+test_hybrid_secret_is_mixed :: proc(t: ^testing.T) {
+	key: ecdh.Private_Key
+	testing.expect(t, ecdh.private_key_generate(&key, .X25519))
+	// The hand-made server follows the construction exactly...
+	testing.expect_value(t, fake_server_handshake(t, &key, false), proto.Error.None)
+	// ...so a server that uses anything but the ML-KEM secret is refused:
+	// X25519 alone cannot complete a handshake.
+	testing.expect_value(t, fake_server_handshake(t, &key, true), proto.Error.Handshake)
+}
+
+@(test)
+test_classic_client_refused :: proc(t: ^testing.T) {
+	key: ecdh.Private_Key
+	testing.expect(t, ecdh.private_key_generate(&key, .X25519))
+
+	// An NB/1 client: plain NX with the same mode byte, and no ML-KEM key.
+	hs: noise.Handshake_State
+	defer noise.handshake_reset(&hs)
+	prologue := [5]u8{'N', 'B', '/', '1', proto.MODE_NX}
+	testing.expect_value(t, noise.handshake_init(&hs, true, prologue[:], nil, nil, "Noise_NX_25519_ChaChaPoly_BLAKE2b"), noise.Status.Ok)
+	msg1, _ := noise.handshake_write_message(&hs, nil, allocator = context.temp_allocator)
+	first := make([]u8, len(msg1) + 1, context.temp_allocator)
+	first[0] = proto.MODE_NX
+	copy(first[1:], msg1)
+
+	c2s, s2c: Pipe
+	defer delete(c2s.buf)
+	defer delete(s2c.buf)
+	testing.expect_value(t, proto.write_frame(pipe_conn(&s2c, &c2s), first), proto.Error.None)
+	srv := new(proto.Session)
+	defer free(srv)
+	testing.expect_value(t, proto.server_handshake(srv, pipe_conn(&c2s, &s2c), &key), proto.Error.Handshake)
+	testing.expect(t, len(s2c.buf) == 0, "the server must not answer a classic handshake")
 }
 
 @(test)

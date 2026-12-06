@@ -37,7 +37,7 @@ and no JavaScript runtime.
 | `src/cmd/nb`    | `main`   | The browser window: SDL3 for windowing, input and drawing, SDL3_ttf (FreeType and HarfBuzz) for text.                                                                                                 |
 | `src/cmd/nbrun` | `main`   | Headless runner for development and tests.                                                                                                                                                            |
 | `src/gdbstub`   | `gdbstub` | GDB remote protocol for `nbrun --gdb`. No I/O; the runner owns the socket.                                                                                                                            |
-| `src/proto`     | `proto`  | NB/1: framing, Noise sessions, messages, bundles, `nb://` URLs, key pinning.                                                                                                                          |
+| `src/proto`     | `proto`  | NB/2: framing, Noise sessions, messages, bundles, `nb://` URLs, key pinning.                                                                                                                          |
 | `src/server`    | `server` | Serves bundles from a directory, one thread per connection. Used by `nbd` and the tests.                                                                                                              |
 | `src/cmd/nbd`   | `main`   | The page server.                                                                                                                                                                                      |
 | `sdk/nb`        | `nb`     | What page authors import: syscall wrappers, a heap over `Mem_Grow`, the entry point, the linker script.                                                                                               |
@@ -376,7 +376,7 @@ Breakpoint 1, 0x0000000000010020 in target ()
      `page_fetch_complete`, which raises a `Fetch` event.
    - **Late answers.** Each loaded page has a serial number, so an answer
      that arrives after the user navigated away or closed the tab is dropped.
-   - **On the server,** the new NB/1 `read` op serves files as they are. See
+   - **On the server,** the new `read` op serves files as they are. See
      [syscalls.md](syscalls.md#fetch-0x300).
    - **Bundle assets.** `nbd` ships the files in `name.assets/` inside the
      bundle of `name.elf`. `host` answers a relative fetch that names one
@@ -417,5 +417,5 @@ Later ideas:
 
 - an accessibility bridge: the semantic tree maps directly onto platform accessibility APIs
 - record and replay
-- hybrid post-quantum handshakes with ML-KEM
+- post-quantum server keys and hybrid publisher signatures with ML-DSA (hybrid ML-KEM handshakes are done; see protocol.md)
 - sending data, not just reading it: a request body, for servers that do more than serve files

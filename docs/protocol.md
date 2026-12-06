@@ -1,15 +1,19 @@
-# Network protocol (NB/1)
+# Network protocol (NB/2)
 
-NB/1 is how the browser (`nb`) fetches pages from servers (`nbd`). The
+NB/2 is how the browser (`nb`) fetches pages from servers (`nbd`). The
 implementation is in [`src/proto`](../src/proto) and
 [`src/server`](../src/server). It is built entirely on Odin's standard
-library (`core:crypto/noise`, `core:net`, `core:encoding/cbor`,
-`core:crypto/ed25519`, `core:crypto/blake2b`), with no TLS or OpenSSL.
+library (`core:crypto/noise`, `core:crypto/mlkem`, `core:net`,
+`core:encoding/cbor`, `core:crypto/ed25519`, `core:crypto/blake2b`), with no
+TLS or OpenSSL.
 
 ## Goals
 
 - **Every connection is encrypted and authenticated.** There is no plaintext
   mode.
+- **Recorded traffic stays private.** Every handshake is a hybrid of X25519
+  and ML-KEM-768, so someone who records a session today and later has a
+  quantum computer still cannot decrypt it.
 - **No certificate authorities.** A server's identity is a static Curve25519
   key, pinned on first use or given in advance in the address.
 - **No ambient tracking.** There are no cookies, and the client presents no
@@ -44,20 +48,52 @@ The client picks one of two Noise patterns:
 
 | Situation | Pattern | |
 | --- | --- | --- |
-| No key known for the server | `Noise_NX_25519_ChaChaPoly_BLAKE2b` | The client is anonymous. The server sends its static key encrypted, and the browser pins it in `known_hosts` (trust on first use, like ssh). |
-| Key known (from the address, `known_hosts` or DNS) | `Noise_NK_25519_ChaChaPoly_BLAKE2b` | The server is authenticated from the first message. If it does not hold the key, it cannot complete the handshake. |
+| No key known for the server | `Noise_NXpsk2_25519_ChaChaPoly_BLAKE2b` | The client is anonymous. The server sends its static key encrypted, and the browser pins it in `known_hosts` (trust on first use, like ssh). |
+| Key known (from the address, `known_hosts` or DNS) | `Noise_NKpsk2_25519_ChaChaPoly_BLAKE2b` | The server is authenticated from the first message. If it does not hold the key, it cannot complete the handshake. |
 
-How the two sides agree on the pattern:
+The `psk2` pre-shared key is not shared in advance. It is the secret of an
+ML-KEM-768 exchange made during the handshake:
+
+```text
+-> mode, Noise message 1 with payload = ML-KEM encapsulation key   (1184 bytes)
+<- ML-KEM ciphertext (1088 bytes), Noise message 2 with an empty payload
+```
 
 1. **Mode byte.** The first handshake frame starts with a mode byte, `X` for
    NX or `K` for NK, followed by the Noise message.
-2. **Prologue.** The prologue is `NB/1` followed by the mode byte. Changing
+2. **Prologue.** The prologue is `NB/2` followed by the mode byte. Changing
    either in transit makes the handshake fail.
-3. **Server.** The server accepts both patterns, using its static key.
-4. **Split.** After the second message both sides split into transport keys.
+3. **Message one.** The client makes a new ML-KEM-768 key pair for every
+   connection and sends the encapsulation key as the payload of Noise message
+   one, which puts it in the handshake transcript.
+4. **Message two.** The server accepts both patterns, using its static key.
+   It encapsulates to the client's key and uses the shared secret as the PSK.
+   The frame holds the ML-KEM ciphertext, then Noise message two. The
+   ciphertext comes first because the client needs the secret before it can
+   read the Noise part.
+5. **Hybrid secrecy.** The `psk` token at the end of message two mixes the
+   ML-KEM secret into the same chaining key as the X25519 results, so the
+   transport keys are safe unless both X25519 and ML-KEM are broken. A
+   changed key or ciphertext leaves the two sides with different keys, so
+   message two fails to decrypt and the handshake fails.
+6. **Split.** After the second message both sides split into transport keys.
    Each later frame carries exactly one Noise ciphertext: up to 65519 bytes of
    plaintext plus a 16-byte tag.
-5. **Rekeying.** Each direction rekeys after every 2^20 messages.
+7. **Rekeying.** Each direction rekeys after every 2^20 messages.
+
+ML-KEM adds about 2.3 KB and roughly 0.1 ms of computation (both sides
+together) to each handshake. Pooled connections pay it once.
+
+**What stays classical.** Server keys are still X25519, so the hybrid
+exchange protects recorded traffic, not identity. A future attacker with a
+quantum computer could impersonate a server live, and could learn which
+server key an NX handshake revealed. Post-quantum server keys and hybrid
+publisher signatures (ML-DSA) are listed under
+[Not yet implemented](#not-yet-implemented).
+
+**No fallback.** There is no classical mode. A server rejects a handshake
+without an ML-KEM key (such as one from an NB/1 client), and an NB/1 server
+cannot complete an NB/2 handshake, so a downgrade cannot be forced.
 
 If a pinned key no longer matches, the browser refuses the page and explains
 how to un-pin the key if the change was expected. It cannot tell a
@@ -192,6 +228,9 @@ bundle = {
 }
 ```
 
+The signing context keeps the name `NB/1 bundle`: the bundle format did not
+change in NB/2, so existing signatures stay valid.
+
 The browser rejects any bundle whose hash does not match its content, and any
 signed bundle whose signature does not verify. The **transport key** proves
 which server you are talking to. The **publisher key**, used with
@@ -226,8 +265,11 @@ and back send its hash as `have`, so an unchanged page costs only a 304.
 
 - **Per-site client keys (`Noise_XK`):** passwordless logins that cannot be
   linked across sites.
-- **Hybrid post-quantum handshakes:** `core:crypto/mlkem` provides ML-KEM-768,
-  and one option is an `NKpsk2` variant keyed from an ML-KEM exchange. This
-  needs a design review first.
+- **Hybrid publisher signatures:** an ML-DSA-65 signature next to the ed25519
+  one (`core:crypto/mldsa`), both required when present.
+- **Post-quantum server keys:** an identity that hashes the X25519 key
+  together with an ML-DSA key, with the server signing the handshake hash.
+  Addresses, DNS records and `known_hosts` would keep 32-byte keys, but NK
+  needs the raw X25519 key, so this needs a design review first.
 - **Compression:** the standard library only decompresses;
   `vendor:compress/lz4` could fill the gap.

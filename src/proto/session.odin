@@ -109,6 +109,35 @@ tcp_conn :: proc(sock: net.TCP_Socket) -> Conn {
 	}
 }
 
+// A TCP connection whose reads must all finish by `deadline`, however the
+// peer spreads its bytes out. A per-read timeout alone lets a peer that
+// sends one byte every few seconds hold a connection open forever; a server
+// moves the deadline forward for each phase (the handshake, then each
+// request) instead. Writes keep the socket's send timeout.
+Deadline_TCP :: struct {
+	sock:     net.TCP_Socket,
+	deadline: time.Tick,
+}
+
+deadline_conn :: proc(d: ^Deadline_TCP) -> Conn {
+	return Conn {
+		data = d,
+		read = proc(data: rawptr, buf: []u8) -> int {
+			d := (^Deadline_TCP)(data)
+			left := time.tick_diff(time.tick_now(), d.deadline)
+			if left < time.Millisecond || net.set_option(d.sock, .Receive_Timeout, left) != nil {
+				return -1
+			}
+			n, err := net.recv_tcp(d.sock, buf)
+			return n if err == nil else -1
+		},
+		write = proc(data: rawptr, buf: []u8) -> bool {
+			_, err := net.send_tcp((^Deadline_TCP)(data).sock, buf)
+			return err == nil
+		},
+	}
+}
+
 // Applies the I/O timeouts both ends use, so a stalled peer cannot hold a thread forever.
 tcp_set_timeouts :: proc(sock: net.TCP_Socket) {
 	net.set_option(sock, .Receive_Timeout, IO_TIMEOUT)

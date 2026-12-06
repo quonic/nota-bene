@@ -22,8 +22,14 @@ Config :: struct {
 	static_key:      ecdh.Private_Key,   // the server's identity
 	signer:          proto.Publisher_Key, // publisher key, used when `sign` is set
 	sign:            bool,
-	max_connections: int,
+	max_connections: int, // open connections in all; 0 for DEFAULT_MAX_CONNECTIONS
+	max_per_address: int, // open connections from one address (IPv6: one /64); 0 for DEFAULT_MAX_PER_ADDRESS
 	max_requests:    int, // per connection; 0 for no limit
+	// How long a client may take to complete the handshake, and to send each
+	// request in full after the previous answer (idle time included). These
+	// are deadlines for the whole phase, not per read. 0 for the defaults.
+	handshake_timeout: time.Duration,
+	request_timeout:   time.Duration,
 	log:             bool,
 	// Files never served, even when they lie under root: nbd puts its key
 	// files here. Compared as absolute paths.
@@ -37,6 +43,9 @@ Server :: struct {
 	active:   int,          // open connections (atomic)
 	stopping: bool,         // (atomic)
 	requests: int,          // requests answered (atomic)
+
+	addr_lock: sync.Mutex,
+	per_addr:  map[Address_Key]int, // open connections by address_key
 
 	cache_lock: sync.Mutex,
 	cache:      map[string]Cached_Bundle,
@@ -54,9 +63,55 @@ Cached_Bundle :: struct {
 
 MAX_PATH :: 1024
 
+// The browser keeps up to proto.POOL_MAX_PER_HOST idle connections to a
+// server, but it does not cap how many it opens at once, and a page may have
+// 16 fetches in flight. So one address gets room for two busy tabs (or a few
+// users behind one NAT), and no single address can take more than an eighth
+// of the server.
+DEFAULT_MAX_CONNECTIONS   :: 256
+DEFAULT_MAX_PER_ADDRESS   :: 32
+DEFAULT_HANDSHAKE_TIMEOUT :: 5 * time.Second
+DEFAULT_REQUEST_TIMEOUT   :: proto.IO_TIMEOUT
+
+// What a connection's address counts against: the whole IPv4 address, or
+// the /64 prefix of an IPv6 one, since one host or network usually holds a
+// whole /64. IPv4 addresses (also when they arrive IPv4-mapped on an IPv6
+// socket) are kept in the ::ffff:0:0/96 form, so they never share a key
+// with an IPv6 prefix.
+Address_Key :: [16]u8
+
+address_key :: proc(a: net.Address) -> (k: Address_Key) {
+	v4: net.IP4_Address
+	switch v in a {
+	case net.IP4_Address:
+		v4 = v
+	case net.IP6_Address:
+		if v[0] == 0 && v[1] == 0 && v[2] == 0 && v[3] == 0 && v[4] == 0 && v[5] == 0xFFFF {
+			v4 = {u8(u16(v[6]) >> 8), u8(u16(v[6])), u8(u16(v[7]) >> 8), u8(u16(v[7]))}
+			break
+		}
+		for i in 0 ..< 4 {
+			k[2 * i], k[2 * i + 1] = u8(u16(v[i]) >> 8), u8(u16(v[i]))
+		}
+		return
+	}
+	k[10], k[11] = 0xFF, 0xFF
+	copy(k[12:], v4[:])
+	return
+}
+
 listen :: proc(srv: ^Server, ep: net.Endpoint) -> net.Network_Error {
 	if srv.cfg.max_connections <= 0 {
-		srv.cfg.max_connections = 64
+		srv.cfg.max_connections = DEFAULT_MAX_CONNECTIONS
+	}
+	if srv.cfg.max_per_address <= 0 {
+		srv.cfg.max_per_address = DEFAULT_MAX_PER_ADDRESS
+	}
+	if srv.cfg.handshake_timeout <= 0 {
+		srv.cfg.handshake_timeout = DEFAULT_HANDSHAKE_TIMEOUT
+	}
+	if srv.cfg.request_timeout <= 0 {
+		srv.cfg.request_timeout = DEFAULT_REQUEST_TIMEOUT
 	}
 	sock := net.listen_tcp(ep) or_return
 	srv.sock = sock
@@ -89,9 +144,42 @@ serve :: proc(srv: ^Server) {
 			net.close(client)
 			continue
 		}
+		if !claim_address(srv, peer.address) {
+			sync.atomic_sub(&srv.active, 1)
+			net.close(client)
+			log(srv, peer, "-", "refused: %d connections from this address already", srv.cfg.max_per_address)
+			continue
+		}
 		thread.create_and_start_with_poly_data3(srv, client, peer, handle_connection, self_cleanup = true)
 	}
 	net.close(srv.sock)
+}
+
+// Counts a new connection against its address, unless that would exceed
+// max_per_address.
+@(private)
+claim_address :: proc(srv: ^Server, a: net.Address) -> bool {
+	k := address_key(a)
+	sync.mutex_lock(&srv.addr_lock)
+	defer sync.mutex_unlock(&srv.addr_lock)
+	n := srv.per_addr[k]
+	if n >= srv.cfg.max_per_address {
+		return false
+	}
+	srv.per_addr[k] = n + 1
+	return true
+}
+
+@(private)
+release_address :: proc(srv: ^Server, a: net.Address) {
+	k := address_key(a)
+	sync.mutex_lock(&srv.addr_lock)
+	defer sync.mutex_unlock(&srv.addr_lock)
+	if n := srv.per_addr[k]; n > 1 {
+		srv.per_addr[k] = n - 1
+	} else {
+		delete_key(&srv.per_addr, k)
+	}
 }
 
 // Stops serve from another thread and waits for open connections to finish.
@@ -125,6 +213,7 @@ destroy :: proc(srv: ^Server) {
 		srv.cache[path] = Cached_Bundle{}
 	}
 	delete(srv.cache)
+	delete(srv.per_addr)
 	// The keys are the caller's to set, but wiping them is the server's job
 	// once it is done.
 	ecdh.private_key_clear(&srv.cfg.static_key)
@@ -134,6 +223,7 @@ destroy :: proc(srv: ^Server) {
 @(private)
 handle_connection :: proc(srv: ^Server, sock: net.TCP_Socket, peer: net.Endpoint) {
 	defer sync.atomic_sub(&srv.active, 1)
+	defer release_address(srv, peer.address)
 	defer net.close(sock)
 	defer free_all(context.temp_allocator)
 	proto.tcp_set_timeouts(sock)
@@ -141,7 +231,10 @@ handle_connection :: proc(srv: ^Server, sock: net.TCP_Socket, peer: net.Endpoint
 	s := new(proto.Session)
 	defer free(s)
 	defer proto.session_close(s)
-	if err := proto.server_handshake(s, proto.tcp_conn(sock), &srv.cfg.static_key); err != nil {
+	// Each phase must finish by its deadline, so a client that trickles
+	// bytes cannot hold a connection (and a thread) open indefinitely.
+	d := proto.Deadline_TCP{sock = sock, deadline = time.tick_add(time.tick_now(), srv.cfg.handshake_timeout)}
+	if err := proto.server_handshake(s, proto.deadline_conn(&d), &srv.cfg.static_key); err != nil {
 		log(srv, peer, "-", "handshake failed: %s", proto.error_text(err))
 		return
 	}
@@ -149,6 +242,7 @@ handle_connection :: proc(srv: ^Server, sock: net.TCP_Socket, peer: net.Endpoint
 		if srv.cfg.max_requests > 0 && n >= srv.cfg.max_requests {
 			return
 		}
+		d.deadline = time.tick_add(time.tick_now(), srv.cfg.request_timeout)
 		req: proto.Request
 		if proto.recv_cbor(s, &req, context.temp_allocator) != nil {
 			return // closed, timed out or garbage: end the connection

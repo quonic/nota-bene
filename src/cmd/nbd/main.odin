@@ -1,4 +1,4 @@
-// nbd serves pages over NB/1: every connection is a Noise session, and every
+// nbd serves pages over NB/2: every connection is a Noise session, and every
 // page is sent as a hashed (optionally signed) bundle.
 package main
 

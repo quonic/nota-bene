@@ -1,4 +1,4 @@
-// Package proto implements NB/1, the browser's network protocol: Noise
+// Package proto implements NB/2, the browser's network protocol: Noise
 // sessions over TCP, request/response messages, page bundles, nb:// URLs and
 // server-key pinning. See docs/protocol.md.
 package proto

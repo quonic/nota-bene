@@ -7,7 +7,7 @@ We don't do HTML, CSS, nor JS. Just small, fast and compiled pages.
 - **Pages are RISC-V programs.** The VM runs standard RV64GC code, so pages can be written in Odin (with the SDK in `sdk/nb`) or in any language with an RV64 compiler.
 - **Syscalls follow the Linux convention.** A page calls the browser with `ecall`, putting the number in `a7` and the arguments in `a0`–`a5`. Everything the browser hands out is an opaque capability handle; the page never sees a host pointer.
 - **Pages describe meaning, the browser draws.** A page builds a semantic tree of headings, paragraphs (with links, emphasis and code inline), inputs and so on, plus a canvas node for custom drawing. The browser handles layout. Because the browser knows what everything on the page is, text selection, copying and find-in-page already work on every page with no page code. Accessibility and user font settings can follow the same way.
-- **Every connection is encrypted** with the Noise protocol from Odin's standard library. Server keys are pinned on first use, like ssh, so there are no certificate authorities and no OpenSSL.
+- **Every connection is encrypted** with the Noise protocol from Odin's standard library, in a hybrid handshake with ML-KEM-768 so recorded traffic stays private even against a future quantum computer. Server keys are pinned on first use, like ssh, so there are no certificate authorities and no OpenSSL.
 
 Done so far:
 
@@ -91,7 +91,7 @@ box direction="column" gap="12"
 - Odin Programming Language
 - Custom virtual machine: a user-mode RV64GC interpreter
 - SDL3 and SDL3_ttf (FreeType and HarfBuzz) for windowing and text
-- `core:crypto/noise` (Noise NX/NK, X25519, ChaCha20-Poly1305, BLAKE2b) for transport encryption, and ed25519 for page signatures
+- `core:crypto/noise` (Noise NXpsk2/NKpsk2, X25519, ChaCha20-Poly1305, BLAKE2b) and `core:crypto/mlkem` (ML-KEM-768) for hybrid post-quantum transport encryption, and ed25519 for page signatures
 
 ## Supported Platforms
 

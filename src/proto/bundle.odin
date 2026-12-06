@@ -6,8 +6,6 @@ import "core:crypto/ed25519"
 import "core:crypto/hkdf"
 import "core:crypto/mldsa"
 import "core:encoding/cbor"
-import "core:encoding/hex"
-import "core:os"
 import "core:strings"
 
 HASH_SIZE :: 32
@@ -141,29 +139,30 @@ bundle_encode :: proc(code: []u8, assets: map[string][]u8, signer: ^Publisher_Ke
 
 // Decodes and verifies a bundle: the hash must match the content, and a
 // signature, if present, must verify against the included publisher key,
-// both halves of it.
-bundle_decode :: proc(data: []u8, allocator := context.allocator) -> (b: Bundle, err: Error) {
-	if cbor.unmarshal(data, &b, {.Disallow_Streaming}, allocator, context.temp_allocator) != nil {
+// both halves of it. A rejected bundle is returned empty, with nothing left
+// to free.
+bundle_decode :: proc(data: []u8, allocator := context.allocator) -> (Bundle, Error) {
+	b: Bundle
+	if cbor.unmarshal(data, &b, {.Disallow_Streaming}, allocator, context.temp_allocator) != nil || !bundle_verify(&b) {
 		bundle_destroy(&b, allocator)
 		return {}, .Bad_Bundle
 	}
-	defer if err != nil {
-		bundle_destroy(&b, allocator)
-	}
+	return b, nil
+}
+
+@(private)
+bundle_verify :: proc(b: ^Bundle) -> bool {
 	want, ok := bundle_hash(b.code, b.assets)
 	if !ok || len(b.hash) != HASH_SIZE || string(b.hash) != string(want[:]) {
-		return b, .Bad_Bundle
+		return false
 	}
 	switch {
 	case len(b.publisher) == 0 && len(b.sig) == 0:
+		return true
 	case len(b.publisher) == PUBLISHER_SIZE && len(b.sig) == PUBLISHER_SIGNATURE_SIZE:
-		if !publisher_verify(b.publisher, signed_message(b.hash, b.publisher), b.sig) {
-			return b, .Bad_Bundle
-		}
-	case:
-		return b, .Bad_Bundle // includes NB/1's ed25519-only signatures
+		return publisher_verify(b.publisher, signed_message(b.hash, b.publisher), b.sig)
 	}
-	return b, nil
+	return false // includes NB/1's ed25519-only signatures
 }
 
 bundle_destroy :: proc(b: ^Bundle, allocator := context.allocator) {
@@ -196,25 +195,16 @@ publisher_verify :: proc(publisher, msg, sig: []u8) -> bool {
 	)
 }
 
-// Loads a publisher signing key (its seed, as hex text), creating it if
-// missing.
+// Loads a publisher signing key (its seed, as hex text), creating it only
+// if the file does not exist.
 signing_key_load_or_create :: proc(path: string, key: ^Publisher_Key) -> (created: bool, ok: bool) {
-	if data, err := os.read_entire_file(path, context.temp_allocator); err == nil {
-		decoded, derr := hex.decode(transmute([]u8)strings.trim_space(string(data)), context.temp_allocator)
-		defer crypto.zero_explicit(raw_data(decoded), len(decoded))
-		if derr != nil {
-			return false, false
-		}
-		return false, publisher_key_from_seed(key, decoded)
-	}
-	if !crypto.HAS_RAND_BYTES {
-		return false, false
-	}
 	seed: [PUBLISHER_SEED_SIZE]u8
 	defer crypto.zero_explicit(&seed, size_of(seed))
-	crypto.rand_bytes(seed[:])
-	if !publisher_key_from_seed(key, seed[:]) {
+	if exists, rok := read_secret_file(path, seed[:]); exists {
+		return false, rok && publisher_key_from_seed(key, seed[:])
+	} else if !rok || !crypto.HAS_RAND_BYTES {
 		return false, false
 	}
-	return true, write_private_file(path, strings.concatenate({string(hex.encode(seed[:], context.temp_allocator)), "\n"}, context.temp_allocator))
+	crypto.rand_bytes(seed[:])
+	return true, publisher_key_from_seed(key, seed[:]) && create_secret_file(path, seed[:])
 }

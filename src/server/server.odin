@@ -125,6 +125,10 @@ destroy :: proc(srv: ^Server) {
 		srv.cache[path] = Cached_Bundle{}
 	}
 	delete(srv.cache)
+	// The keys are the caller's to set, but wiping them is the server's job
+	// once it is done.
+	ecdh.private_key_clear(&srv.cfg.static_key)
+	proto.publisher_key_clear(&srv.cfg.signer)
 }
 
 @(private)

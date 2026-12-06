@@ -42,6 +42,22 @@ TCP. Each message is framed as a 2-byte big-endian length followed by that
 many bytes, from 1 to 65535. Both sides time out stalled reads and writes
 after 15 s.
 
+The server also limits how long and how many connections a client can hold
+(`src/server`; the defaults are below):
+
+- **Deadlines for whole phases, not single reads.** The client must complete
+  the handshake within 5 s of connecting, and send each request in full within
+  15 s of the previous answer (idle time included). A client that trickles
+  bytes, each well within the per-read timeout, is still cut off.
+- **Connections per address.** At most 32 open connections from one address,
+  counting IPv6 addresses by their /64 prefix, and at most 256 in all.
+  `nbd --max-per-address` and `--max-connections` change these. A browser
+  keeps 4 idle connections per server, but a page with many fetches in
+  flight (up to 16) opens more for a moment, hence the room.
+- **Not covered.** A client that reads its answer very slowly can still hold
+  a connection: writes only have the 15 s per-write timeout. So can many
+  addresses together, up to the overall limit.
+
 ## Handshake
 
 The client picks one of two Noise patterns:

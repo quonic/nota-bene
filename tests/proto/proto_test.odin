@@ -15,6 +15,7 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
+import "core:time"
 
 import "../../src/proto"
 import "../../src/server"
@@ -967,6 +968,159 @@ test_fetch :: proc(t: ^testing.T) {
 	proto.read_result_destroy(&rd)
 
 	testing.expect(t, sync.atomic_load(&srv.requests) >= 4)
+}
+
+@(test)
+test_address_key :: proc(t: ^testing.T) {
+	v4 := server.address_key(net.IP4_Address{192, 0, 2, 7})
+	mapped := server.address_key(net.IP6_Address{0, 0, 0, 0, 0, 0xFFFF, 0xC000, 0x0207})
+	testing.expect(t, v4 == mapped, "an IPv4-mapped address counts as the IPv4 address")
+	testing.expect(t, v4 != server.address_key(net.IP4_Address{192, 0, 2, 8}), "IPv4 addresses count one by one")
+	a := server.address_key(net.IP6_Address{0x2001, 0xdb8, 1, 2, 0xaaaa, 0, 0, 1})
+	b := server.address_key(net.IP6_Address{0x2001, 0xdb8, 1, 2, 0xbbbb, 1, 2, 3})
+	c := server.address_key(net.IP6_Address{0x2001, 0xdb8, 1, 3, 0, 0, 0, 1})
+	testing.expect(t, a == b, "IPv6 addresses in one /64 count together")
+	testing.expect(t, a != c, "different /64s count apart")
+	loop6 := server.address_key(net.IP6_Address{0, 0, 0, 0, 0, 0, 0, 1})
+	testing.expect(t, loop6 != v4 && loop6 != server.address_key(net.IP4_Address{0, 0, 0, 1}), "IPv6 prefixes never share a key with IPv4")
+}
+
+// Starts `srv` on a loopback port; stop it with stop_test_server.
+start_test_server :: proc(t: ^testing.T, srv: ^server.Server) -> ^thread.Thread {
+	srv.cfg.root = BUILD_DIR
+	testing.expect(t, ecdh.private_key_generate(&srv.cfg.static_key, .X25519))
+	if err := server.listen(srv, {address = net.IP4_Loopback, port = 0}); !testing.expectf(t, err == nil, "listen: %v", err) {
+		return nil
+	}
+	return thread.create_and_start_with_poly_data(srv, server.serve)
+}
+
+stop_test_server :: proc(srv: ^server.Server, th: ^thread.Thread) {
+	if th == nil {
+		return
+	}
+	server.stop(srv)
+	thread.join(th)
+	thread.destroy(th)
+	server.destroy(srv)
+}
+
+// Whether the peer closes `sock` within `wait`.
+closed_within :: proc(sock: net.TCP_Socket, wait: time.Duration) -> bool {
+	net.set_option(sock, .Receive_Timeout, wait)
+	buf: [64]u8
+	n, err := net.recv_tcp(sock, buf[:])
+	#partial switch err {
+	case .None:
+		return n == 0
+	case .Timeout, .Would_Block:
+		return false
+	}
+	return true
+}
+
+// Sends `data` one byte every `interval` (then nothing) until the server
+// closes the connection or `limit` passes. Returns whether it closed, and
+// how long that took.
+drip_until_closed :: proc(sock: net.TCP_Socket, data: []u8, interval, limit: time.Duration) -> (closed: bool, took: time.Duration) {
+	start := time.tick_now()
+	for i := 0; time.tick_since(start) < limit; i += 1 {
+		if i < len(data) {
+			if _, err := net.send_tcp(sock, data[i:i + 1]); err != nil {
+				return true, time.tick_since(start)
+			}
+		}
+		if closed_within(sock, interval) {
+			return true, time.tick_since(start)
+		}
+	}
+	return false, time.tick_since(start)
+}
+
+@(test)
+test_server_per_address_cap :: proc(t: ^testing.T) {
+	srv: server.Server
+	srv.cfg.max_per_address = 2
+	th := start_test_server(t, &srv)
+	defer stop_test_server(&srv, th)
+	ep := net.Endpoint{net.IP4_Loopback, srv.endpoint.port}
+
+	// Two connections from one address stay open (waiting for a
+	// handshake); the third is closed at once.
+	socks: [3]net.TCP_Socket
+	for &s in socks {
+		err: net.Network_Error
+		s, err = net.dial_tcp(ep)
+		testing.expect_value(t, err, nil)
+	}
+	testing.expect(t, !closed_within(socks[0], 300 * time.Millisecond), "the first connection must stay open")
+	testing.expect(t, !closed_within(socks[1], 10 * time.Millisecond), "the second connection must stay open")
+	testing.expect(t, closed_within(socks[2], 300 * time.Millisecond), "the third connection from one address must be refused")
+	net.close(socks[2])
+
+	// Closing one gives its slot back once the server notices.
+	net.close(socks[0])
+	reopened := false
+	for _ in 0 ..< 20 {
+		s, err := net.dial_tcp(ep)
+		if err == nil && !closed_within(s, 100 * time.Millisecond) {
+			reopened = true
+		}
+		net.close(s)
+		if reopened {
+			break
+		}
+	}
+	testing.expect(t, reopened, "a closed connection's slot must come back")
+	net.close(socks[1])
+}
+
+@(test)
+test_server_handshake_deadline :: proc(t: ^testing.T) {
+	srv: server.Server
+	srv.cfg.handshake_timeout = 300 * time.Millisecond
+	th := start_test_server(t, &srv)
+	defer stop_test_server(&srv, th)
+
+	// A client that trickles its first frame a byte at a time, well within
+	// the per-read timeout, is still cut off at the handshake deadline.
+	sock, err := net.dial_tcp(net.Endpoint{net.IP4_Loopback, srv.endpoint.port})
+	testing.expect_value(t, err, nil)
+	defer net.close(sock)
+	frame: [2 + proto.MSG1_SIZE]u8
+	frame[0], frame[1] = u8(proto.MSG1_SIZE >> 8), u8(proto.MSG1_SIZE & 0xFF)
+	closed, took := drip_until_closed(sock, frame[:], 50 * time.Millisecond, 3 * time.Second)
+	testing.expectf(t, closed && took < 2 * time.Second, "the server must close a trickled handshake at its deadline (closed=%v after %v)", closed, took)
+}
+
+@(test)
+test_server_request_deadline :: proc(t: ^testing.T) {
+	srv: server.Server
+	srv.cfg.request_timeout = 300 * time.Millisecond
+	th := start_test_server(t, &srv)
+	defer stop_test_server(&srv, th)
+
+	sock, err := net.dial_tcp(net.Endpoint{net.IP4_Loopback, srv.endpoint.port})
+	testing.expect_value(t, err, nil)
+	defer net.close(sock)
+	s := new(proto.Session)
+	defer free(s)
+	_, herr := proto.client_handshake(s, proto.tcp_conn(sock), nil)
+	testing.expect_value(t, herr, proto.Error.None)
+
+	// Prompt requests are answered, each with a fresh deadline.
+	for id in 1 ..= 3 {
+		testing.expect_value(t, proto.send_cbor(s, proto.Request{id = u64(id), op = proto.OP_READ, path = "/no-such-file"}), proto.Error.None)
+		head: proto.Response_Head
+		testing.expect_value(t, proto.recv_cbor(s, &head, context.temp_allocator), proto.Error.None)
+		testing.expect_value(t, head.status, proto.STATUS_NOT_FOUND)
+		time.sleep(150 * time.Millisecond) // half the deadline, between requests
+	}
+
+	// A request trickled a byte at a time is cut off at the deadline.
+	frame := [?]u8{0x01, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	closed, took := drip_until_closed(sock, frame[:], 50 * time.Millisecond, 3 * time.Second)
+	testing.expectf(t, closed && took < 2 * time.Second, "the server must close a trickled request at its deadline (closed=%v after %v)", closed, took)
 }
 
 // Files on the exclusion list (nbd's own keys) are never served, by either op.

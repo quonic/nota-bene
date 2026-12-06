@@ -23,6 +23,11 @@ options:
   --bind ADDR     address to listen on (default 0.0.0.0)
   --key FILE      server identity key, created if missing (default nbd.key)
   --sign FILE     sign bundles with this publisher key, created if missing
+  --max-connections N
+                  open connections at most (default 256)
+  --max-per-address N
+                  open connections from one address at most; IPv6
+                  addresses count by /64 (default 32)
   --quiet         do not log requests
   -h, --help      show this help
 `
@@ -34,6 +39,7 @@ main :: proc() {
 	key_path := "nbd.key"
 	sign_path := ""
 	quiet := false
+	max_connections, max_per_address := 0, 0
 
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
@@ -65,6 +71,17 @@ main :: proc() {
 			sign_path = value(args, &i)
 		case "--quiet":
 			quiet = true
+		case "--max-connections", "--max-per-address":
+			v, ok := strconv.parse_int(value(args, &i), 10)
+			if !ok || v < 1 || v > 100_000 {
+				fmt.eprintfln("nbd: %s needs a number from 1 to 100000", arg)
+				os.exit(2)
+			}
+			if arg == "--max-connections" {
+				max_connections = v
+			} else {
+				max_per_address = v
+			}
 		case:
 			if strings.has_prefix(arg, "-") {
 				fmt.eprintf("nbd: unknown option %q\n\n%s", arg, USAGE)
@@ -81,6 +98,8 @@ main :: proc() {
 	srv: server.Server
 	srv.cfg.root = root
 	srv.cfg.log = !quiet
+	srv.cfg.max_connections = max_connections
+	srv.cfg.max_per_address = max_per_address
 	created, ok := proto.static_key_load_or_create(key_path, &srv.cfg.static_key)
 	if !ok {
 		fmt.eprintfln("nbd: cannot read or create the key file %s", key_path)

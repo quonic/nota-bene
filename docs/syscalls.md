@@ -322,26 +322,28 @@ case .Fetch:
 - **The `Fetch` event.** `a` is the server's status: 200 with the file as the
   body, or 404 or 500 with the server's message as the body. When no answer
   came back, `a` is a negated error code: `-NET` if the server could not be
-  reached or failed the key check, `-RANGE` if the body is over 16 MiB.
+  reached or failed the identity check, `-RANGE` if the body is over 16 MiB.
   `b` is the body's length.
-- **Keys.** A fetch authenticates the server like a page load does. It uses
-  the key named in the manifest line or the URL, else the pinned key from
-  `known_hosts`, else the key is pinned on first use. Relative requests
-  carry the key the page itself was loaded from. A server holding a
-  different key cannot answer them, even at the same address.
+- **Server ids.** A fetch authenticates the server like a page load does.
+  It uses the id named in the manifest line or the URL, else the id pinned
+  in `servers`, else ids from DNS, else the id is pinned on first use.
+  Relative requests carry the id the page itself was loaded from. A server
+  with a different id cannot answer them, even at the same address. Fetched
+  data is never signed, so unlike pages it is not checked against a pinned
+  publisher.
 - **Closing a stream** with `Handle_Close` discards the body, or cancels a
   request that is still pending. A cancelled request still counts towards
   the 16 in flight until the network gives up on it. That way, opening and
   closing streams in a loop cannot pile up connections.
 - **No ambient credentials.** Requests carry no cookies and no client
   identity. They may share an idle connection with earlier requests and page
-  loads to the same server and key.
+  loads to the same server and id.
 
 ## Storage (`0x400`)
 
 Each site gets a private key-value store that persists across visits. The
 size of the store is the manifest's `storage` quota, at most 16 MiB. A site
-is the server's address together with its key, so a server with a new key
+is the server's address together with its id, so a server with a new id
 cannot read what pages stored under the old one. Local pages get one store
 per file. Without a quota, every call fails with `-PERM`.
 
@@ -380,12 +382,14 @@ storage 1M                  # persistent storage quota
   | --------------------------------- | ------------------------------------------------------------------------- |
   | `fetch nb://example.org`          | every path on example.org, port 4040                                      |
   | `fetch nb://example.org:5000/api` | `/api` and everything below it, by whole segments (`/api/x`, not `/apix`) |
-  | `fetch nb://<key>@example.org`    | example.org, and only if it proves it holds `<key>`                       |
-  | `fetch /`                         | the page's own server, with the key the page was loaded from              |
+  | `fetch nb://<id>@example.org`     | example.org, and only if it proves `<id>` is its id                       |
+  | `fetch /`                         | the page's own server, with the id the page was loaded from               |
   | `fetch /data`                     | `/data` and below on the page's own server                                |
 
   Relative lines keep a page portable between servers. Lines in any other
-  form are ignored, with a warning.
+  form are ignored, with a warning. Lines written before NB/3 name an X25519
+  key, which never matches a server's id: rebuild them with the id `nbd`
+  prints.
 
 - **`abi`** is the ABI version the page was built for. The browser refuses to
   load a page with a higher version than it supports.

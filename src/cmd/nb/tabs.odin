@@ -78,9 +78,7 @@ close_tab :: proc(b: ^Browser, t: ^Tab) -> bool {
 		// joining is bounded by the protocol's I/O timeouts.
 		thread.join(t.job.thread)
 		thread.destroy(t.job.thread)
-		proto.fetch_result_destroy(&t.job.result)
-		delete(t.job.location)
-		free(t.job)
+		fetch_job_destroy(t.job)
 	}
 	for h in t.history {
 		delete(h)

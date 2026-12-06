@@ -7,13 +7,13 @@ import "core:strings"
 DEFAULT_PORT :: 4040
 SCHEME       :: "nb://"
 
-// nb://[key@]host[:port][/path]
+// nb://[id@]host[:port][/path]
 URL :: struct {
 	host:    string, // without brackets for IPv6 literals
 	port:    u16,
 	path:    string, // always starts with '/'
 	key:     Key,
-	has_key: bool,   // the URL itself names the server's key
+	has_key: bool,   // the URL itself names the server's id
 }
 
 is_nb_url :: proc(s: string) -> bool {
@@ -77,7 +77,7 @@ parse_url :: proc(s: string) -> (u: URL, ok: bool) {
 	return u, true
 }
 
-// "host:port", the form used for dialing and in known_hosts.
+// "host:port", the form used for dialing and in the pin files.
 host_port :: proc(u: URL, allocator := context.allocator) -> string {
 	if strings.contains_rune(u.host, ':') {
 		return fmt.aprintf("[%s]:%d", u.host, u.port, allocator = allocator)

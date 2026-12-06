@@ -147,8 +147,14 @@ run :: proc(opts: Options) -> int {
 	}
 
 	b.profile = opts.profile if opts.profile != "" else proto.config_dir(context.temp_allocator)
-	kh_path, _ := filepath.join({b.profile, "known_hosts"}, context.temp_allocator)
-	proto.known_hosts_load(&b.known_hosts, kh_path)
+	pin_file :: proc(b: ^Browser, name: string) -> string {
+		path, _ := filepath.join({b.profile, name}, context.temp_allocator)
+		return path
+	}
+	proto.pins_load(&b.servers, pin_file(&b, "servers"), proto.SERVERS_HEADER)
+	proto.pins_load(&b.publishers, pin_file(&b, "publishers"), proto.PUBLISHERS_HEADER)
+	// Only read, for the first NB/3 visit to a server pinned before NB/3.
+	proto.pins_load(&b.legacy_hosts, pin_file(&b, "known_hosts"))
 	b.pool = proto.pool_create(proto.os_resolver())
 	defer net_shutdown(&b)
 	places_init(&b)

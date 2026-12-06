@@ -2,9 +2,6 @@ package proto
 
 import "core:crypto"
 import "core:crypto/blake2b"
-import "core:crypto/ed25519"
-import "core:crypto/hkdf"
-import "core:crypto/mldsa"
 import "core:encoding/cbor"
 import "core:strings"
 
@@ -35,61 +32,38 @@ Bundle :: struct {
 // anything else the publisher key signs.
 SIGN_CONTEXT :: "NB/2 bundle\x00"
 
-PUBLISHER_DSA :: mldsa.Parameters.ML_DSA_65
-DSA_PUBLIC_KEY_SIZE :: 1952 // mldsa.PUBLIC_KEY_SIZES[PUBLISHER_DSA]
-DSA_SIGNATURE_SIZE  :: 3309 // mldsa.SIGNATURE_SIZES[PUBLISHER_DSA]
+PUBLISHER_SIZE           :: SIGNING_PUBLIC_SIZE    // 1984
+PUBLISHER_SIGNATURE_SIZE :: SIGNING_SIGNATURE_SIZE // 3373
 
-PUBLISHER_SIZE           :: ed25519.PUBLIC_KEY_SIZE + DSA_PUBLIC_KEY_SIZE // 1984
-PUBLISHER_SIGNATURE_SIZE :: ed25519.SIGNATURE_SIZE + DSA_SIGNATURE_SIZE   // 3373
-
-// A publisher key file holds one 32-byte seed. It is the ed25519 private key
-// as it always was, and the ML-DSA-65 seed is derived from it, so key files
-// made before signatures were hybrid keep their ed25519 key. Someone who
-// breaks ed25519 recovers its secret scalar, not this seed (that would take
-// a SHA-512 preimage), so the derived key stays secret.
-PUBLISHER_SEED_SIZE :: ed25519.PRIVATE_KEY_SIZE
+// A publisher's signing key: a composite key (identity.odin) whose ML-DSA
+// seed is derived under its own label. The key file holds the seed, which is
+// also the ed25519 private key, so key files made before signatures were
+// hybrid keep their ed25519 key.
+Publisher_Key :: Signing_Key
+PUBLISHER_SEED_SIZE :: SEED_SIZE
 @(private)
 DSA_SEED_INFO :: "NB publisher ML-DSA-65 seed"
 
-// A publisher's signing key: both halves of the hybrid.
-Publisher_Key :: struct {
-	ed:  ed25519.Private_Key,
-	dsa: mldsa.Private_Key,
-}
-
-// Sets up both halves of `key` from a publisher seed.
 publisher_key_from_seed :: proc(key: ^Publisher_Key, seed: []u8) -> bool {
-	if len(seed) != PUBLISHER_SEED_SIZE || !ed25519.private_key_set_bytes(&key.ed, seed) {
-		return false
-	}
-	dsa_seed: [mldsa.PRIVATE_KEY_SEED_SIZE]u8
-	defer crypto.zero_explicit(&dsa_seed, size_of(dsa_seed))
-	hkdf.extract_and_expand(.SHA512, nil, seed, transmute([]u8)string(DSA_SEED_INFO), dsa_seed[:])
-	return mldsa.private_key_set_bytes(&key.dsa, PUBLISHER_DSA, dsa_seed[:])
+	return signing_key_from_seed(key, seed, DSA_SEED_INFO)
 }
 
-publisher_key_clear :: proc(key: ^Publisher_Key) {
-	ed25519.private_key_clear(&key.ed)
-	mldsa.private_key_clear(&key.dsa)
-}
+publisher_key_clear :: signing_key_clear
 
 // Writes the composite public key, as it goes in Bundle.publisher.
-publisher_public_bytes :: proc(key: ^Publisher_Key, dst: []u8) {
-	ensure(len(dst) == PUBLISHER_SIZE, "proto: invalid publisher key buffer")
-	ed25519.private_key_public_bytes(&key.ed, dst[:ed25519.PUBLIC_KEY_SIZE])
-	mldsa.private_key_public_bytes(&key.dsa, dst[ed25519.PUBLIC_KEY_SIZE:])
+publisher_public_bytes :: signing_key_public_bytes
+
+// What publishers are pinned by: BLAKE2b-256 of the composite public key.
+// It covers both keys, so a bundle that keeps someone's ed25519 key but
+// brings its own ML-DSA key is another publisher.
+publisher_id :: proc(publisher: []u8) -> Key {
+	return hash_parts(publisher)
 }
 
-// A short form of a composite publisher key for people to compare, in the
-// same style as key_fingerprint. It covers both keys, so a bundle that keeps
-// someone's ed25519 key but brings its own ML-DSA key shows another name.
-publisher_fingerprint :: proc(publisher: []u8, allocator := context.allocator) -> string {
-	k: Key
-	ctx: blake2b.Context
-	blake2b.init(&ctx, KEY_SIZE)
-	blake2b.update(&ctx, publisher)
-	blake2b.final(&ctx, k[:])
-	return key_fingerprint(k, allocator)
+// A short form of a publisher for people to compare, in the same style as
+// key_fingerprint.
+publisher_fingerprint :: proc(publisher: []u8, allocator := context.allocator, chars := 16) -> string {
+	return key_fingerprint(publisher_id(publisher), allocator, chars)
 }
 
 @(private)
@@ -127,9 +101,7 @@ bundle_encode :: proc(code: []u8, assets: map[string][]u8, signer: ^Publisher_Ke
 	sig: [PUBLISHER_SIGNATURE_SIZE]u8
 	if signer != nil {
 		publisher_public_bytes(signer, pub[:])
-		msg := signed_message(hash[:], pub[:])
-		ed25519.sign(&signer.ed, msg, sig[:ed25519.SIGNATURE_SIZE])
-		mldsa.sign(&signer.dsa, nil, msg, sig[ed25519.SIGNATURE_SIZE:]) or_return
+		composite_sign(signer, nil, signed_message(hash[:], pub[:]), sig[:]) or_return
 		b.publisher = pub[:]
 		b.sig = sig[:]
 	}
@@ -160,7 +132,7 @@ bundle_verify :: proc(b: ^Bundle) -> bool {
 	case len(b.publisher) == 0 && len(b.sig) == 0:
 		return true
 	case len(b.publisher) == PUBLISHER_SIZE && len(b.sig) == PUBLISHER_SIGNATURE_SIZE:
-		return publisher_verify(b.publisher, signed_message(b.hash, b.publisher), b.sig)
+		return composite_verify(b.publisher, nil, signed_message(b.hash, b.publisher), b.sig)
 	}
 	return false // includes NB/1's ed25519-only signatures
 }
@@ -176,23 +148,6 @@ bundle_destroy :: proc(b: ^Bundle, allocator := context.allocator) {
 	delete(b.publisher, allocator)
 	delete(b.sig, allocator)
 	b^ = {}
-}
-
-// Checks both halves of a composite signature. Both lengths are already
-// checked.
-@(private)
-publisher_verify :: proc(publisher, msg, sig: []u8) -> bool {
-	ed_pub: ed25519.Public_Key
-	if !ed25519.public_key_set_bytes(&ed_pub, publisher[:ed25519.PUBLIC_KEY_SIZE]) ||
-	   !ed25519.verify(&ed_pub, msg, sig[:ed25519.SIGNATURE_SIZE]) {
-		return false
-	}
-	dsa_pub: mldsa.Public_Key
-	defer mldsa.public_key_clear(&dsa_pub)
-	return(
-		mldsa.public_key_set_bytes(&dsa_pub, PUBLISHER_DSA, publisher[ed25519.PUBLIC_KEY_SIZE:]) &&
-		mldsa.verify(&dsa_pub, nil, msg, sig[ed25519.SIGNATURE_SIZE:]) \
-	)
 }
 
 // Loads a publisher signing key (its seed, as hex text), creating it only

@@ -37,7 +37,7 @@ and no JavaScript runtime.
 | `src/cmd/nb`    | `main`   | The browser window: SDL3 for windowing, input and drawing, SDL3_ttf (FreeType and HarfBuzz) for text.                                                                                                 |
 | `src/cmd/nbrun` | `main`   | Headless runner for development and tests.                                                                                                                                                            |
 | `src/gdbstub`   | `gdbstub` | GDB remote protocol for `nbrun --gdb`. No I/O; the runner owns the socket.                                                                                                                            |
-| `src/proto`     | `proto`  | NB/2: framing, Noise sessions, messages, bundles, `nb://` URLs, key pinning.                                                                                                                          |
+| `src/proto`     | `proto`  | NB/3: framing, Noise sessions, server identities, messages, bundles, `nb://` URLs, pinning.                                                                                                          |
 | `src/server`    | `server` | Serves bundles from a directory, one thread per connection. Used by `nbd` and the tests.                                                                                                              |
 | `src/cmd/nbd`   | `main`   | The page server.                                                                                                                                                                                      |
 | `sdk/nb`        | `nb`     | What page authors import: syscall wrappers, a heap over `Mem_Grow`, the entry point, the linker script.                                                                                               |
@@ -298,7 +298,7 @@ Breakpoint 1, 0x0000000000010020 in target ()
    reload and back.
 3. **Network** (done). `nbd` serves signed, content-addressed bundles over
    Noise on port 4040. `nb` fetches `nb://` addresses on a background thread,
-   pins server keys on first use, and revalidates its cache by hash. See
+   pins server ids and publishers on first use, and revalidates its cache by hash. See
    [protocol.md](protocol.md).
 4. **Browser chrome** (done):
    - **Tabs.** Each tab has its own page, history, layout and caches.
@@ -339,7 +339,7 @@ Breakpoint 1, 0x0000000000010020 in target ()
        fragment at a time, so they follow the real shaped text in either
        direction.
    - **Per-site storage** with quotas from the manifest, keyed by the
-     server's verified key.
+     server's verified id.
    - **History and bookmarks.** Every page that loads is recorded with its
      address, a title (the manifest's `title`, else the page's first
      heading) and the time. A page visited again moves to the top and keeps
@@ -369,7 +369,7 @@ Breakpoint 1, 0x0000000000010020 in target ()
        history or bookmarks.
 5. **Pages fetch data** (done). `Fetch_Open` and `Fetch_Read` reach only the
    servers named in the manifest's `fetch` lines. `fetch /` means the page's
-   own server, held to the key the page was loaded from.
+   own server, held to the id the page was loaded from.
    - **Who does what.** `host` resolves each request and checks it against the
      manifest, then hands it to the front end through `Page.fetch_proc`. `nb`
      runs the request on a thread and delivers the answer with
@@ -384,7 +384,7 @@ Breakpoint 1, 0x0000000000010020 in target ()
      no round trip.
    - **Connection reuse.** `nb` keeps a `proto.Pool` of idle, authenticated
      connections, shared by page loads and fetches. A connection is reused
-     only for the same address and key.
+     only for the same address and server id.
 6. **Images** (done). `Image_Set_Data` hands the browser a PNG or JPEG
    that the page embedded or fetched.
    - **Decoding.** `host` decodes it with Odin's `core:image`, which is pure
@@ -417,5 +417,4 @@ Later ideas:
 
 - an accessibility bridge: the semantic tree maps directly onto platform accessibility APIs
 - record and replay
-- post-quantum server keys with ML-DSA (hybrid ML-KEM handshakes and hybrid ed25519 + ML-DSA publisher signatures are done; see protocol.md)
 - sending data, not just reading it: a request body, for servers that do more than serve files

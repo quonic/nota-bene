@@ -9,14 +9,17 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 
-// Server keys published in DNS: a TXT record such as "v=nb1; key=<key>" at
+// Server ids published in DNS: a TXT record such as "v=nb3; id=<id>" at
 // _nb.<host> for the default port, or _<port>._nb.<host> for any other. A
-// client that has no key for a server asks DNS before falling back to trust
-// on first use. See docs/protocol.md.
+// client that has no id for a server asks DNS before falling back to trust
+// on first use. Records from before NB/3 ("v=nb1; key=...") name another
+// kind of key and count as no record. See docs/protocol.md.
+//
+// In this file and the pool, "keys" are server ids.
 
-DNS_TXT_VERSION :: "nb1"
+DNS_TXT_VERSION :: "nb3"
 
-// At most this many distinct keys are taken from a server's records (enough
+// At most this many distinct ids are taken from a server's records (enough
 // for a key rotation); further ones are ignored.
 MAX_DNS_KEYS :: 4
 
@@ -235,7 +238,7 @@ txt_rdata_text :: proc(rdata: string, allocator := context.allocator) -> (text: 
 	return strings.to_string(sb), true
 }
 
-// Where a server's key is published: _nb.<host> for the default port,
+// Where a server's id is published: _nb.<host> for the default port,
 // _<port>._nb.<host> for any other.
 dns_record_name :: proc(host: string, port: u16, allocator := context.allocator) -> string {
 	h := strings.to_lower(strings.trim_suffix(host, "."), context.temp_allocator)
@@ -245,9 +248,9 @@ dns_record_name :: proc(host: string, port: u16, allocator := context.allocator)
 	return fmt.aprintf("_%d._nb.%s", port, h, allocator = allocator)
 }
 
-// The TXT value that publishes `k`.
+// The TXT value that publishes the server id `k`.
 dns_txt_value :: proc(k: Key, allocator := context.allocator) -> string {
-	return fmt.aprintf("v=%s; key=%s", DNS_TXT_VERSION, key_string(k, context.temp_allocator), allocator = allocator)
+	return fmt.aprintf("v=%s; id=%s", DNS_TXT_VERSION, key_string(k, context.temp_allocator), allocator = allocator)
 }
 
 // Whether DNS is asked about `host`: never for IP literals, localhost,
@@ -282,8 +285,8 @@ dns_lookup_allowed :: proc(host: string) -> bool {
 }
 
 // Parses one TXT value: `;`-separated `name=value` fields, the first of
-// which must be v=nb1. Whitespace around fields and '=' is ignored, and so
-// are unknown fields. Exactly one `key` field must name a valid key.
+// which must be v=nb3. Whitespace around fields and '=' is ignored, and so
+// are unknown fields. Exactly one `id` field must name a valid id.
 dns_txt_key :: proc(value: string) -> (k: Key, ok: bool) {
 	rest := value
 	first, have := true, false
@@ -304,9 +307,9 @@ dns_txt_key :: proc(value: string) -> (k: Key, ok: bool) {
 			first = false
 			continue
 		}
-		if strings.equal_fold(name, "key") {
+		if strings.equal_fold(name, "id") {
 			if have {
-				return {}, false // two keys in one record: ambiguous
+				return {}, false // two ids in one record: ambiguous
 			}
 			k = key_parse(val) or_return
 			have = true
@@ -315,8 +318,8 @@ dns_txt_key :: proc(value: string) -> (k: Key, ok: bool) {
 	return k, have
 }
 
-// The distinct keys in a server's TXT values. Values that are not valid
-// v=nb1 records are skipped.
+// The distinct ids in a server's TXT values. Values that are not valid
+// v=nb3 records are skipped.
 dns_txt_keys :: proc(values: []string) -> (keys: DNS_Keys) {
 	outer: for v in values {
 		k := dns_txt_key(v) or_continue

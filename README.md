@@ -23,7 +23,7 @@ Done so far:
 - [Architecture](docs/architecture.md): components, execution model, memory layout, how pages are built, roadmap
 - [Instruction set](docs/isa.md): why RISC-V, what is implemented, how faults work
 - [Syscall ABI](docs/syscalls.md): every syscall, error code, event and limit, plus the page manifest
-- [Network protocol](docs/protocol.md): Noise handshakes, framing, page bundles, key pinning
+- [Network protocol](docs/protocol.md): Noise handshakes, server identities, framing, page bundles, pinning
 
 ## Building
 
@@ -50,12 +50,12 @@ Open a page in the browser:
 Serve pages over the network and browse them:
 
 ```sh
-./build/nbd build/site            # prints the server key; creates nbd.key on first run
+./build/nbd build/site            # prints the server id; creates nbd.id on first run
 ./build/nb nb://localhost/        # in another terminal
 ./build/nb nb://localhost/feed    # a page that fetches build/site/feed.txt
 ```
 
-On the first visit, `nb` pins the server's key in `~/.config/nota-bene/known_hosts`. Site storage, `history` and `bookmarks` also live in that directory; use `--profile DIR` to point `nb` somewhere else. Later visits fail loudly if the server cannot prove it holds that key. `nbd --sign publisher.key` also signs every page with both ed25519 and ML-DSA-65, and `nb` shows who signed it in the status bar.
+On the first visit, `nb` pins the server's id in `~/.config/nota-bene/servers`. Site storage, `history` and `bookmarks` also live in that directory; use `--profile DIR` to point `nb` somewhere else. Later visits fail loudly if the server cannot prove that id is its own: every server signs each handshake with both ed25519 and ML-DSA-65. `nbd --sign publisher.key` also signs every page the same way. `nb` shows who signed it in the status bar, pins the publisher in `publishers`, and refuses later pages from that server that another publisher signed, or that nobody signed.
 
 Keys:
 
@@ -91,7 +91,7 @@ box direction="column" gap="12"
 - Odin Programming Language
 - Custom virtual machine: a user-mode RV64GC interpreter
 - SDL3 and SDL3_ttf (FreeType and HarfBuzz) for windowing and text
-- `core:crypto/noise` (Noise NXpsk2/NKpsk2, X25519, ChaCha20-Poly1305, BLAKE2b) and `core:crypto/mlkem` (ML-KEM-768) for hybrid post-quantum transport encryption, and ed25519 with ML-DSA-65 (`core:crypto/mldsa`) for hybrid page signatures
+- `core:crypto/noise` (Noise NNpsk2, X25519, ChaCha20-Poly1305, BLAKE2b) and `core:crypto/mlkem` (ML-KEM-768) for hybrid post-quantum transport encryption, and ed25519 with ML-DSA-65 (`core:crypto/mldsa`) for hybrid server identities and page signatures
 
 ## Supported Platforms
 

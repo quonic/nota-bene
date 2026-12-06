@@ -29,7 +29,7 @@ Done so far:
 
 Requirements:
 
-- [Odin](https://odin-lang.org) (tested with `dev-2026-10`)
+- [Odin](https://odin-lang.org) (tested with `dev-2026-12`). On Linux, build Odin's `kb_text_shape` library once with `$ODIN_ROOT/vendor/kb_text_shape/src/build_unix.sh`; Odin ships it prebuilt only for Windows and macOS.
 - `clang` with the riscv64 target
 - `ld.lld`
 - `llvm-objcopy`

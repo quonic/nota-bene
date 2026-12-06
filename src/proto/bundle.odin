@@ -112,8 +112,8 @@ bundle_destroy :: proc(b: ^Bundle, allocator := context.allocator) {
 // Loads a publisher signing key (hex text), creating it if missing.
 signing_key_load_or_create :: proc(path: string, key: ^ed25519.Private_Key) -> (created: bool, ok: bool) {
 	if data, err := os.read_entire_file(path, context.temp_allocator); err == nil {
-		decoded, dok := hex.decode(transmute([]u8)strings.trim_space(string(data)), context.temp_allocator)
-		if !dok || len(decoded) != ed25519.PRIVATE_KEY_SIZE {
+		decoded, derr := hex.decode(transmute([]u8)strings.trim_space(string(data)), context.temp_allocator)
+		if derr != nil || len(decoded) != ed25519.PRIVATE_KEY_SIZE {
 			return false, false
 		}
 		return false, ed25519.private_key_set_bytes(key, decoded)

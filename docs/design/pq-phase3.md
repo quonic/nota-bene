@@ -1,6 +1,6 @@
 # Phase 3 design: post-quantum server identity and pinned publishers
 
-Status: **design agreed, not implemented.** This revision follows two
+Status: **implemented.** This revision follows two
 independent design reviews of an earlier draft. They were by Claude Opus 5.5
 and Claude Fable 5.2. The draft proposed an X25519 + ML-DSA identity on NX,
 called option A. The reviews proposed a simpler variant, option E, and it

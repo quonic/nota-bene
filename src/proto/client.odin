@@ -3,14 +3,13 @@ package proto
 import "base:runtime"
 import "core:fmt"
 import "core:net"
-import "core:slice"
 import "core:strings"
 import "core:sync"
 
 Fetch_Result :: struct {
 	err:          Error,
 	detail:       string, // extra context for err, e.g. the server's message
-	server_key:   Key,    // the key the server proved it holds
+	server_key:   Key,    // the id the server proved; with .Key_Mismatch, the one it offered
 	not_modified: bool,   // the bundle matching `have` is still current
 	bundle:       Bundle, // valid when err == nil and !not_modified
 	dns:          DNS_Answer, // what DNS said; .Keys: the server was held to them
@@ -27,15 +26,15 @@ fetch_result_destroy :: proc(r: ^Fetch_Result, allocator := context.allocator) {
 Client :: struct {
 	sock:       net.TCP_Socket,
 	session:    ^Session,
-	server_key: Key,    // the key the server proved it holds
+	server_key: Key,    // the id the server proved
 	host:       string, // host_port of the address it was opened for
 	next_id:    u64,
 	allocator:  runtime.Allocator, // owns session and host
 }
 
-// Connects and runs the handshake. The server must prove it holds one of
-// `keys`, or any key when there are none: NK for exactly one key, otherwise
-// NX, with the key it reveals checked before anything is sent.
+// Connects and runs the handshake. The server must prove one of `keys` is
+// its id, or any id when there are none. With .Key_Mismatch, c is closed but
+// c.server_key holds the id the server offered, for error messages.
 @(private)
 client_open :: proc(u: URL, keys: []Key, pool: ^Pool, allocator := context.allocator) -> (c: Client, err: Error, detail: string) {
 	host := host_port(u, context.temp_allocator)
@@ -61,16 +60,12 @@ client_open :: proc(u: URL, keys: []Key, pool: ^Pool, allocator := context.alloc
 		host      = strings.clone(host, conn_allocator),
 		allocator = conn_allocator,
 	}
-	pinned: Maybe(Key)
-	if len(keys) == 1 {
-		pinned = keys[0]
-	}
-	c.server_key, err = client_handshake(c.session, tcp_conn(sock), pinned)
-	if err == nil && len(keys) > 1 && !slice.contains(keys, c.server_key) {
-		err = .Key_Mismatch
-	}
+	id: Key
+	id, err = client_handshake(c.session, tcp_conn(sock), keys)
+	c.server_key = id
 	if err != nil {
 		client_close(&c)
+		c.server_key = id if err == .Key_Mismatch else {}
 	}
 	return
 }
@@ -103,10 +98,10 @@ client_request :: proc(c: ^Client, req: Request) -> (head: Response_Head, err: E
 // meantime is replaced by a new one once: both ops only read, so asking
 // again is safe.
 //
-// The server must prove it holds `pinned`. Without a pinned key the pool
-// looks in DNS; a key found there must be proven in the same way, and there
+// The server must prove `pinned` is its id. Without a pinned id the pool
+// looks in DNS; an id found there must be proven in the same way, and there
 // is no falling back to trust on first use if it is not. Only when DNS has
-// no key, or could not be asked, does the handshake accept whatever key the
+// no id, or could not be asked, does the handshake accept whatever id the
 // server has; `dns` tells the caller which.
 @(private)
 exchange :: proc(pool: ^Pool, u: URL, pinned: Maybe(Key), req: Request, allocator := context.allocator) -> (c: Client, head: Response_Head, err: Error, detail: string, dns: DNS_Answer) {
@@ -152,9 +147,9 @@ client_done :: proc(pool: ^Pool, c: ^Client, complete: bool) {
 // Fetches the bundle at `u`, over an idle connection from `pool` or a new
 // one. Blocking: run it off the UI thread.
 //
-// `pinned` is the key already trusted for this server (see pinned_key);
-// without one the pool's resolver may find keys in DNS (r.dns), and
-// otherwise the handshake learns the key. Either way the caller decides
+// `pinned` is the id already trusted for this server (see pinned_key);
+// without one the pool's resolver may find ids in DNS (r.dns), and
+// otherwise the handshake learns the id. Either way the caller decides
 // whether to pin it, but must not pin when r.dns is .Failed: the next
 // visit should ask DNS again. `have` is the hash of a cached copy, if any.
 fetch :: proc(u: URL, pinned: Maybe(Key), have: []u8, pool: ^Pool = nil, allocator := context.allocator) -> (r: Fetch_Result) {
@@ -162,6 +157,7 @@ fetch :: proc(u: URL, pinned: Maybe(Key), have: []u8, pool: ^Pool = nil, allocat
 	head: Response_Head
 	c, head, r.err, r.detail, r.dns = exchange(pool, u, pinned, Request{op = OP_GET, path = u.path, have = have}, allocator)
 	if r.err != nil {
+		r.server_key = c.server_key // set only for .Key_Mismatch
 		return
 	}
 	r.server_key = c.server_key
@@ -215,6 +211,7 @@ read :: proc(u: URL, pinned: Maybe(Key), max_size: int, pool: ^Pool = nil, alloc
 	head: Response_Head
 	c, head, r.err, r.detail, r.dns = exchange(pool, u, pinned, Request{op = OP_READ, path = u.path}, allocator)
 	if r.err != nil {
+		r.server_key = c.server_key // set only for .Key_Mismatch
 		return
 	}
 	r.server_key = c.server_key

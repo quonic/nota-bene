@@ -103,10 +103,12 @@ Browser :: struct {
 	using cur: ^Tab,
 
 	// Network (net.odin)
-	known_hosts: proto.Known_Hosts,
-	cache:       map[string]Cached_Page,
-	pool:        ^proto.Pool, // idle connections, shared by page loads and fetches
-	profile:     string, // directory for known_hosts and site storage
+	servers:      proto.Pins, // pinned server ids
+	publishers:   proto.Pins, // pinned page publishers
+	legacy_hosts: proto.Pins, // known_hosts from before NB/3: read, never written
+	cache:        map[string]Cached_Page,
+	pool:         ^proto.Pool, // idle connections, shared by page loads and fetches
+	profile:      string, // directory for the pin files and site storage
 	fetches:     [dynamic]^Data_Fetch, // pages' own requests, from every tab
 	last_serial: u64,
 

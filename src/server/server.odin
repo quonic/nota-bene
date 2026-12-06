@@ -1,8 +1,7 @@
-// Package server serves page bundles over NB/2 from a directory. It is the
+// Package server serves page bundles over NB/3 from a directory. It is the
 // core of nbd, and is also started in-process by the tests.
 package server
 
-import "core:crypto/ecdh"
 import "core:fmt"
 import "core:hash"
 import "core:net"
@@ -19,7 +18,7 @@ import "../proto"
 
 Config :: struct {
 	root:            string,
-	static_key:      ecdh.Private_Key,   // the server's identity
+	identity:        proto.Server_Identity, // proven in every handshake
 	signer:          proto.Publisher_Key, // publisher key, used when `sign` is set
 	sign:            bool,
 	max_connections: int, // open connections in all; 0 for DEFAULT_MAX_CONNECTIONS
@@ -216,7 +215,7 @@ destroy :: proc(srv: ^Server) {
 	delete(srv.per_addr)
 	// The keys are the caller's to set, but wiping them is the server's job
 	// once it is done.
-	ecdh.private_key_clear(&srv.cfg.static_key)
+	proto.server_identity_clear(&srv.cfg.identity)
 	proto.publisher_key_clear(&srv.cfg.signer)
 }
 
@@ -234,7 +233,7 @@ handle_connection :: proc(srv: ^Server, sock: net.TCP_Socket, peer: net.Endpoint
 	// Each phase must finish by its deadline, so a client that trickles
 	// bytes cannot hold a connection (and a thread) open indefinitely.
 	d := proto.Deadline_TCP{sock = sock, deadline = time.tick_add(time.tick_now(), srv.cfg.handshake_timeout)}
-	if err := proto.server_handshake(s, proto.deadline_conn(&d), &srv.cfg.static_key); err != nil {
+	if err := proto.server_handshake(s, proto.deadline_conn(&d), &srv.cfg.identity); err != nil {
 		log(srv, peer, "-", "handshake failed: %s", proto.error_text(err))
 		return
 	}
@@ -330,6 +329,25 @@ send_ok :: proc(srv: ^Server, s: ^proto.Session, req: proto.Request, peer: net.E
 	}
 	log(srv, peer, req.path, "200 %d bytes%s", len(body), " (read)" if req.op == proto.OP_READ else "")
 	return true
+}
+
+// The key file of servers from before NB/3: an X25519 private key, by
+// default in the working directory, which was often the served root.
+LEGACY_KEY_FILE :: "nbd.key"
+
+// The absolute form of `path`, for Config.exclude. The file need not exist:
+// then its directory is resolved and the name appended, so a key file that
+// appears later is still excluded.
+exclude_path :: proc(path: string, allocator := context.allocator) -> (abs: string, ok: bool) {
+	if a, err := os.get_absolute_path(path, allocator); err == nil {
+		return a, true
+	}
+	dir, derr := os.get_absolute_path(filepath.dir(path), context.temp_allocator)
+	if derr != nil {
+		return "", false
+	}
+	joined, jerr := filepath.join({dir, filepath.base(path)}, allocator)
+	return joined, jerr == nil
 }
 
 @(private)

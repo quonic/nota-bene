@@ -1,10 +1,11 @@
-// nbd serves pages over NB/2: every connection is a Noise session, and every
+// nbd serves pages over NB/3: every connection is a Noise session, and every
 // page is sent as a hashed (optionally signed) bundle.
 package main
 
 import "core:fmt"
 import "core:net"
 import "core:os"
+import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 
@@ -21,7 +22,7 @@ options:
   --port N        port to listen on (default 4040; ports below 1024 need
                   privileges, e.g. sudo setcap cap_net_bind_service=+ep nbd)
   --bind ADDR     address to listen on (default 0.0.0.0)
-  --key FILE      server identity key, created if missing (default nbd.key)
+  --key FILE      server identity key, created if missing (default nbd.id)
   --sign FILE     sign bundles with this publisher key, created if missing
   --max-connections N
                   open connections at most (default 256)
@@ -36,7 +37,7 @@ main :: proc() {
 	root := "."
 	port := proto.DEFAULT_PORT
 	bind := "0.0.0.0"
-	key_path := "nbd.key"
+	key_path := "nbd.id"
 	sign_path := ""
 	quiet := false
 	max_connections, max_per_address := 0, 0
@@ -100,13 +101,16 @@ main :: proc() {
 	srv.cfg.log = !quiet
 	srv.cfg.max_connections = max_connections
 	srv.cfg.max_per_address = max_per_address
-	created, ok := proto.static_key_load_or_create(key_path, &srv.cfg.static_key)
-	if !ok {
-		fmt.eprintfln("nbd: cannot read or create the key file %s", key_path)
+	created, kerr := proto.server_identity_load_or_create(key_path, &srv.cfg.identity)
+	if kerr != nil {
+		fmt.eprintfln("nbd: cannot use the key file %s: %s", key_path, proto.key_file_error_text(kerr))
 		os.exit(1)
 	}
 	if created {
 		fmt.printfln("nbd: created a new server key in %s (keep it private)", key_path)
+		if os.exists(server.LEGACY_KEY_FILE) {
+			fmt.printfln("nbd: %s is a server key from before NB/3; it is no longer used (nor served), and may be deleted", server.LEGACY_KEY_FILE)
+		}
 	}
 	if sign_path != "" {
 		screated, sok := proto.signing_key_load_or_create(sign_path, &srv.cfg.signer)
@@ -120,15 +124,18 @@ main :: proc() {
 		srv.cfg.sign = true
 	}
 	// The key files may well sit in the served directory (both default to
-	// it): never hand them out.
+	// it): never hand them out, nor a key file from before NB/3, which was
+	// kept in the working directory, often the served one. The old file is
+	// excluded whether or not it exists now.
+	legacy_in_root, _ := filepath.join({root, server.LEGACY_KEY_FILE}, context.temp_allocator)
 	exclude := make([dynamic]string)
-	for path in ([]string{key_path, sign_path}) {
+	for path in ([]string{key_path, sign_path, server.LEGACY_KEY_FILE, legacy_in_root}) {
 		if path == "" {
 			continue
 		}
-		abs, err := os.get_absolute_path(path, context.allocator)
-		if err != nil {
-			fmt.eprintfln("nbd: cannot resolve %s: %v", path, err)
+		abs, ok := server.exclude_path(path)
+		if !ok {
+			fmt.eprintfln("nbd: cannot resolve %s", path)
 			os.exit(1)
 		}
 		append(&exclude, abs)
@@ -148,17 +155,17 @@ main :: proc() {
 		os.exit(1)
 	}
 
-	pub := proto.public_key_of(&srv.cfg.static_key)
-	key := proto.key_string(pub, context.temp_allocator)
+	id := srv.cfg.identity.id
+	id_text := proto.key_string(id, context.temp_allocator)
 	fmt.printfln("nbd: serving %s on %s", root, net.endpoint_to_string(srv.endpoint, context.temp_allocator))
-	fmt.printfln("nbd: server key %s", key)
+	fmt.printfln("nbd: server id %s", id_text)
 	host := "localhost" if port == proto.DEFAULT_PORT else fmt.tprintf("localhost:%d", port)
-	fmt.printfln("nbd: open nb://%s/ (or nb://%s@%s/ to skip trust-on-first-use)", host, key, host)
-	fmt.printfln("nbd: to publish the key in DNS: %s TXT \"%s\"", proto.dns_record_name("<host>", u16(port), context.temp_allocator), proto.dns_txt_value(pub, context.temp_allocator))
+	fmt.printfln("nbd: open nb://%s/ (or nb://%s@%s/ to skip trust-on-first-use)", host, id_text, host)
+	fmt.printfln("nbd: to publish the id in DNS: %s TXT \"%s\"", proto.dns_record_name("<host>", u16(port), context.temp_allocator), proto.dns_txt_value(id, context.temp_allocator))
 	if srv.cfg.sign {
 		publisher: [proto.PUBLISHER_SIZE]u8
 		proto.publisher_public_bytes(&srv.cfg.signer, publisher[:])
-		fmt.printfln("nbd: signing pages as %s", proto.publisher_fingerprint(publisher[:], context.temp_allocator))
+		fmt.printfln("nbd: signing pages as %s", proto.key_string(proto.publisher_id(publisher[:]), context.temp_allocator))
 	}
 	server.serve(&srv)
 }

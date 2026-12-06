@@ -61,28 +61,30 @@ test_dns_txt_key :: proc(t: ^testing.T) {
 	ks := proto.key_string(k, context.temp_allocator)
 	ots := proto.key_string(other, context.temp_allocator)
 
-	testing.expect_value(t, txt_for(k), fmt.tprintf("v=nb1; key=%s", ks))
+	testing.expect_value(t, txt_for(k), fmt.tprintf("v=nb3; id=%s", ks))
 	valid := []string{
 		txt_for(k),
-		fmt.tprintf("  v = nb1 ;key= %s ;  ", ks),
-		fmt.tprintf("V=NB1;KEY=%s", strings.to_upper(ks, context.temp_allocator)),
-		fmt.tprintf("v=nb1; note=hello world; key=%s; future=1", ks),
+		fmt.tprintf("  v = nb3 ;id= %s ;  ", ks),
+		fmt.tprintf("V=NB3;ID=%s", strings.to_upper(ks, context.temp_allocator)),
+		fmt.tprintf("v=nb3; note=hello world; id=%s; future=1", ks),
 	}
 	for v in valid {
 		got, ok := proto.dns_txt_key(v)
-		testing.expectf(t, ok && got == k, "%q should give the key", v)
+		testing.expectf(t, ok && got == k, "%q should give the id", v)
 	}
 	invalid := []string{
 		"",
-		fmt.tprintf("key=%s", ks),             // no version
-		fmt.tprintf("v=nb2; key=%s", ks),      // another version
-		fmt.tprintf("key=%s; v=nb1", ks),      // the version must come first
-		"v=nb1",                               // no key
-		"v=nb1; key=",
-		"v=nb1; key=tooshort",
-		fmt.tprintf("v=nb1; key=%s1", ks[:51]), // '1' is not base32
-		fmt.tprintf("v=nb1; key=%s; key=%s", ks, ots), // ambiguous
-		fmt.tprintf("v=nb1; junk; key=%s", ks), // a field without '='
+		fmt.tprintf("id=%s", ks),              // no version
+		fmt.tprintf("v=nb1; key=%s", ks),      // a record from before NB/3
+		fmt.tprintf("v=nb1; id=%s", ks),       // an older version, even with an id
+		fmt.tprintf("v=nb3; key=%s", ks),      // ids are named id
+		fmt.tprintf("id=%s; v=nb3", ks),       // the version must come first
+		"v=nb3",                               // no id
+		"v=nb3; id=",
+		"v=nb3; id=tooshort",
+		fmt.tprintf("v=nb3; id=%s1", ks[:51]), // '1' is not base32
+		fmt.tprintf("v=nb3; id=%s; id=%s", ks, ots), // ambiguous
+		fmt.tprintf("v=nb3; junk; id=%s", ks), // a field without '='
 		"v=spf1 include:example.org ~all",
 	}
 	for v in invalid {
@@ -96,7 +98,7 @@ test_dns_txt_key :: proc(t: ^testing.T) {
 @(test)
 test_dns_txt_keys :: proc(t: ^testing.T) {
 	k1, k2 := test_key(1), test_key(2)
-	keys := proto.dns_txt_keys({txt_for(k1), "v=spf1 -all", txt_for(k1), fmt.tprintf("v=nb2; key=%s", proto.key_string(test_key(3), context.temp_allocator)), txt_for(k2)})
+	keys := proto.dns_txt_keys({txt_for(k1), "v=spf1 -all", txt_for(k1), fmt.tprintf("v=nb1; key=%s", proto.key_string(test_key(3), context.temp_allocator)), txt_for(k2)})
 	testing.expect_value(t, keys.count, 2)
 	testing.expect(t, keys.keys[0] == k1 && keys.keys[1] == k2)
 
@@ -137,17 +139,17 @@ test_dns_names :: proc(t: ^testing.T) {
 @(test)
 test_pinned_key :: proc(t: ^testing.T) {
 	k1, k2 := test_key(1), test_key(2)
-	kh: proto.Known_Hosts
+	kh: proto.Pins
 	kh.entries = make(map[string]proto.Key)
-	defer proto.known_hosts_destroy(&kh)
-	proto.known_hosts_set(&kh, "site.test:4040", k2)
+	defer proto.pins_destroy(&kh)
+	proto.pins_set(&kh, "site.test:4040", k2)
 
 	u, _ := proto.parse_url(fmt.tprintf("nb://%s@site.test/", proto.key_string(k1, context.temp_allocator)))
 	key, src := proto.pinned_key(u, &kh)
 	testing.expect(t, src == .URL && key.? == k1, "the address's key wins")
 	u, _ = proto.parse_url("nb://site.test/")
 	key, src = proto.pinned_key(u, &kh)
-	testing.expect(t, src == .Known_Hosts && key.? == k2)
+	testing.expect(t, src == .Pinned && key.? == k2)
 	u, _ = proto.parse_url("nb://other.test/")
 	key, src = proto.pinned_key(u, &kh)
 	testing.expect(t, src == .None && key == nil)
@@ -250,7 +252,7 @@ test_dns_fetch :: proc(t: ^testing.T) {
 		return
 	}
 	defer stop_server(&srv, th)
-	pub := proto.public_key_of(&srv.cfg.static_key)
+	pub := srv.cfg.identity.id
 	wrong, wrong2 := pub, pub
 	wrong[0] ~= 0x40
 	wrong2[1] ~= 0x40
@@ -267,6 +269,7 @@ test_dns_fetch :: proc(t: ^testing.T) {
 	record(&f, "rotating.test", port, txt_for(wrong), txt_for(pub))
 	record(&f, "stale.test", port, txt_for(wrong), txt_for(wrong2))
 	record(&f, "pinned.test", port, txt_for(wrong))
+	record(&f, "legacy.test", port, fmt.tprintf("v=nb1; key=%s", proto.key_string(wrong, context.temp_allocator)))
 	pool := proto.pool_create(fake_resolver(&f))
 	defer proto.pool_close(pool)
 	url :: proc(host: string, port: u16, path := "/hello") -> proto.URL {
@@ -274,7 +277,7 @@ test_dns_fetch :: proc(t: ^testing.T) {
 		return u
 	}
 
-	// The key from DNS: NK succeeds.
+	// The id from DNS: the server proves it.
 	r := proto.fetch(url("good.test", port), nil, nil, pool)
 	testing.expectf(t, r.err == nil, "good: %s %s", proto.error_text(r.err), r.detail)
 	testing.expect(t, r.dns == .Keys && r.server_key == pub)
@@ -283,20 +286,20 @@ test_dns_fetch :: proc(t: ^testing.T) {
 	testing.expect(t, rd.err == nil && rd.status == proto.STATUS_OK && rd.dns == .Keys)
 	proto.read_result_destroy(&rd)
 
-	// A key the server does not hold: refused, with no request sent and no
+	// An id that is not the server's: refused, with no request sent and no
 	// second, unauthenticated attempt.
 	requests, dials := sync.atomic_load(&srv.requests), proto.pool_dials(pool)
 	r = proto.fetch(url("wrong.test", port), nil, nil, pool)
-	testing.expect_value(t, r.err, proto.Error.Handshake)
+	testing.expect_value(t, r.err, proto.Error.Key_Mismatch)
 	testing.expect_value(t, r.dns, proto.DNS_Answer.Keys)
 	proto.fetch_result_destroy(&r)
 	rd = proto.read(url("wrong.test", port, "/hello.elf"), nil, 1 << 20, pool)
-	testing.expect(t, rd.err == .Handshake && rd.dns == .Keys)
+	testing.expect(t, rd.err == .Key_Mismatch && rd.dns == .Keys)
 	proto.read_result_destroy(&rd)
 	testing.expect_value(t, sync.atomic_load(&srv.requests), requests)
 	testing.expect_value(t, proto.pool_dials(pool), dials + 2)
 
-	// Several keys (a rotation): the server must prove one of them.
+	// Several ids (a rotation): the server must prove one of them.
 	r = proto.fetch(url("rotating.test", port), nil, nil, pool)
 	testing.expectf(t, r.err == nil && r.dns == .Keys && r.server_key == pub, "rotating: %v", r.err)
 	proto.fetch_result_destroy(&r)
@@ -307,7 +310,7 @@ test_dns_fetch :: proc(t: ^testing.T) {
 	proto.fetch_result_destroy(&r)
 	testing.expect_value(t, sync.atomic_load(&srv.requests), requests)
 
-	// A pinned key wins, and DNS is not asked.
+	// A pinned id wins, and DNS is not asked.
 	lookups := sync.atomic_load(&f.lookups)
 	r = proto.fetch(url("pinned.test", port), pub, nil, pool)
 	testing.expectf(t, r.err == nil && r.dns == .Not_Asked, "pinned: %v", r.err)
@@ -317,6 +320,10 @@ test_dns_fetch :: proc(t: ^testing.T) {
 	// No record: trust on first use, as before.
 	r = proto.fetch(url("none.test", port), nil, nil, pool)
 	testing.expectf(t, r.err == nil && r.dns == .No_Record && r.server_key == pub, "none: %v", r.err)
+	proto.fetch_result_destroy(&r)
+	// A record from before NB/3 counts as none.
+	r = proto.fetch(url("legacy.test", port), nil, nil, pool)
+	testing.expectf(t, r.err == nil && r.dns == .No_Record && r.server_key == pub, "legacy: %v", r.err)
 	proto.fetch_result_destroy(&r)
 
 	// A failed lookup: the page loads, and the caller learns not to pin.

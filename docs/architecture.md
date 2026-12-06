@@ -417,5 +417,5 @@ Later ideas:
 
 - an accessibility bridge: the semantic tree maps directly onto platform accessibility APIs
 - record and replay
-- post-quantum server keys and hybrid publisher signatures with ML-DSA (hybrid ML-KEM handshakes are done; see protocol.md)
+- post-quantum server keys with ML-DSA (hybrid ML-KEM handshakes and hybrid ed25519 + ML-DSA publisher signatures are done; see protocol.md)
 - sending data, not just reading it: a request body, for servers that do more than serve files
